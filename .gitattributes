@@ -1,0 +1,3 @@
+*.rs linguist-detectable=true
+grub/** linguist-vendored=true
+*.sh linguist-vendored=true
