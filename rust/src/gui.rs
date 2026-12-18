@@ -1,0 +1,4009 @@
+//! Native Win32 GUI (no external crates). Minimal, professional, compact:
+//! white background, near-black text, one accent, hairline borders,
+//! no decorative panels, no gradients. Fixed 560x650 logical window;
+//! all coordinates/fonts scale by DPI so nothing clips. Dropdowns,
+//! buttons, switches and the log view are custom-drawn in the same
+//! design (no Windows-default control look).
+
+use bootra::engine::{self, LogFn};
+use bootra::*;
+use std::ffi::c_void;
+use std::sync::Arc;
+
+type Hwnd = *mut c_void;
+type Hdc = *mut c_void;
+type Hfont = *mut c_void;
+type Hbrush = *mut c_void;
+type Hpen = *mut c_void;
+type Wparam = usize;
+type Lparam = isize;
+type Lresult = isize;
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_CTLCOLORBTN: u32 = 0x0135;
+const WM_COMMAND: u32 = 0x0111;
+const WM_TIMER: u32 = 0x0113;
+const WM_DPICHANGED: u32 = 0x02E0;
+const WM_APP: u32 = 0x8000;
+const MSG_LOG: u32 = WM_APP + 1;
+const MSG_RESULT: u32 = WM_APP + 2;
+const MSG_DISKS: u32 = WM_APP + 3;
+const MSG_STATUS: u32 = WM_APP + 4;
+
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_TABSTOP: u32 = 0x0001_0000;
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+
+const SS_LEFT: u32 = 0x0000;
+const SS_NOPREFIX: u32 = 0x0080;
+const ES_NUMBER: u32 = 0x2000;
+const CBN_SELCHANGE: u32 = 1;
+const BN_CLICKED: u32 = 0;
+
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_RESETCONTENT: u32 = 0x014B;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_SETCURSEL: u32 = 0x014E;
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_GETLBTEXTLEN: u32 = 0x0149;
+const EM_SETLIMITTEXT: u32 = 0x00C5;
+const WM_DEVICECHANGE: u32 = 0x0219;
+const WM_SETFONT: u32 = 0x0030;
+const WM_GETTEXTLENGTH: u32 = 0x000E;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+
+const IDC_ARROW: usize = 32512;
+const IDI_APPLICATION: usize = 32512;
+const SW_SHOW: i32 = 5;
+const TRANSPARENT: i32 = 1;
+const DT_LEFT: u32 = 0x0000;
+const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
+const DT_VCENTER: u32 = 0x0004;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_WORDBREAK: u32 = 0x0010;
+const DT_EXPANDTABS: u32 = 0x0040;
+const DT_CALCRECT: u32 = 0x0400;
+
+const ID_DISK_COMBO: i32 = 101;
+const ID_REFRESH: i32 = 102;
+const ID_STATUS: i32 = 103;
+const ID_STYLE: i32 = 104;
+const ID_BOOTMODE: i32 = 105;
+const ID_TIMEOUT: i32 = 106;
+const ID_BYPASS: i32 = 107;
+const ID_VERIFY: i32 = 108;
+const ID_PREPARE: i32 = 109;
+const ID_UPDATE: i32 = 110;
+const ID_LOG: i32 = 111;
+const ID_ABOUT: i32 = 112;
+const ID_MODAL_OK: i32 = 201;
+const ID_MODAL_CANCEL: i32 = 202;
+
+const WIN_W: i32 = 560;
+const WIN_H: i32 = 650;
+const MARGIN: i32 = 32;
+const CONTENT_W: i32 = WIN_W - 2 * MARGIN;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    lpfn_wnd_proc: Option<extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult>,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut c_void,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: Hbrush,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    w_param: Wparam,
+    l_param: Lparam,
+    time: u32,
+    pt: Point,
+    l_private: u32,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: Hdc,
+    f_erase: i32,
+    rc_paint: Rect,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(cls: *const WndClassW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: Hwnd,
+        menu: *mut c_void,
+        instance: *mut c_void,
+        param: *mut c_void,
+    ) -> Hwnd;
+    fn DefWindowProcW(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult;
+    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+    fn UpdateWindow(hwnd: Hwnd) -> i32;
+    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> Lresult;
+    fn PostQuitMessage(code: i32);
+    fn PostMessageW(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> i32;
+    fn PostThreadMessageW(thread_id: u32, msg: u32, w: Wparam, l: Lparam) -> i32;
+    fn SendMessageW(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult;
+    fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> Hdc;
+    fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> i32;
+    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
+    fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
+    fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
+    fn IsWindowEnabled(hwnd: Hwnd) -> i32;
+    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+    fn GetDlgItem(hwnd: Hwnd, id: i32) -> Hwnd;
+    fn SetFocus(hwnd: Hwnd) -> Hwnd;
+    fn DestroyWindow(hwnd: Hwnd) -> i32;
+    fn LoadCursorW(instance: *mut c_void, name: usize) -> *mut c_void;
+    fn LoadIconW(instance: *mut c_void, name: usize) -> *mut c_void;
+    fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, func: *mut c_void) -> usize;
+    fn DrawTextW(hdc: Hdc, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
+    fn FillRect(hdc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn GetDpiForSystem() -> u32;
+    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+    fn AdjustWindowRectExForDpi(
+        rect: *mut Rect,
+        style: u32,
+        menu: i32,
+        ex_style: u32,
+        dpi: u32,
+    ) -> i32;
+    fn IsWindow(hwnd: Hwnd) -> i32;
+    fn IsDialogMessageW(hwnd: Hwnd, msg: *const Msg) -> i32;
+    fn GetParent(hwnd: Hwnd) -> Hwnd;
+    fn GetDlgCtrlID(hwnd: Hwnd) -> i32;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn ReleaseCapture() -> i32;
+    fn GetCapture() -> Hwnd;
+    fn TrackMouseEvent(tm: *mut TrackMouse) -> i32;
+    fn GetFocus() -> Hwnd;
+    fn GetKeyState(vk: i32) -> i16;
+    fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+    fn GetDC(hwnd: Hwnd) -> Hdc;
+    fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+    fn SetWindowRgn(hwnd: Hwnd, rgn: *mut c_void, redraw: i32) -> i32;
+    fn OpenClipboard(hwnd: Hwnd) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+    fn CloseClipboard() -> i32;
+    fn SystemParametersInfoW(action: u32, param: u32, out: *mut c_void, flags: u32) -> i32;
+    fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateSolidBrush(color: u32) -> Hbrush;
+    fn CreatePen(style: i32, width: i32, color: u32) -> Hpen;
+    fn SelectObject(hdc: Hdc, obj: *mut c_void) -> *mut c_void;
+    fn DeleteObject(obj: *mut c_void) -> i32;
+    fn RoundRect(hdc: Hdc, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> i32;
+    fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+    fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+    fn SetBkColor(hdc: Hdc, color: u32) -> u32;
+    fn MoveToEx(hdc: Hdc, x: i32, y: i32, pt: *mut Point) -> i32;
+    fn LineTo(hdc: Hdc, x: i32, y: i32) -> i32;
+    fn Ellipse(hdc: Hdc, l: i32, t: i32, r: i32, b: i32) -> i32;
+    fn GetStockObject(index: i32) -> *mut c_void;
+    fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> *mut c_void;
+    fn GetTextExtentPoint32W(hdc: Hdc, text: *const u16, len: i32, size: *mut Point) -> i32;
+    fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+    fn DeleteDC(hdc: Hdc) -> i32;
+    fn CreateDIBSection(hdc: Hdc, info: *const c_void, usage: u32,
+                        bits: *mut *mut c_void, section: *mut c_void,
+                        offset: u32) -> *mut c_void;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_family: u32,
+        face: *const u16,
+    ) -> Hfont;
+}
+
+#[link(name = "msimg32")]
+extern "system" {
+    fn AlphaBlend(dest: Hdc, dx: i32, dy: i32, dw: i32, dh: i32,
+                  src: Hdc, sx: i32, sy: i32, sw: i32, sh: i32,
+                  blend: u32) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetCurrentThreadId() -> u32;
+    fn CreateMutexW(attrs: *mut c_void, owner: i32, name: *const u16) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(mem: *mut c_void) -> i32;
+    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn current_dpi() -> u32 {
+    let p = SCALE_PERMILLE.load(std::sync::atomic::Ordering::Relaxed);
+    ((p * 96) / 1000).max(96) as u32
+}
+
+/// Cached solid brushes: WM_CTLCOLOR* must never allocate per call.
+fn cached_brush(color: u32) -> Hbrush {
+    use std::sync::OnceLock;
+    static BG: OnceLock<usize> = OnceLock::new();
+    static FIELD: OnceLock<usize> = OnceLock::new();
+    let slot = if color == COL_FIELD { &FIELD } else { &BG };
+    *slot.get_or_init(|| unsafe { CreateSolidBrush(color) as usize }) as Hbrush
+}
+
+fn work_area() -> Rect {
+    let mut rect = Rect::default();
+    let ok = unsafe { SystemParametersInfoW(0x0030, 0, &mut rect as *mut Rect as *mut c_void, 0) };
+    if ok == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+        rect = Rect {
+            left: 0,
+            top: 0,
+            right: unsafe { GetSystemMetrics(0) },
+            bottom: unsafe { GetSystemMetrics(1) },
+        };
+    }
+    rect
+}
+
+fn centered_in_work(w: i32, h: i32) -> (i32, i32) {
+    let work = work_area();
+    let x = work.left + ((work.right - work.left - w) / 2).max(0);
+    let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
+    (x, y)
+}
+
+/// Shrink the UI scale so the fixed-size window fits the work area
+/// even at high scaling on small screens. Used at startup and on
+/// every DPI change so a later scale reset cannot undo the fit.
+fn fit_scale_to_work_area() {
+    let work = work_area();
+    let avail_h = (work.bottom - work.top).max(200);
+    let avail_w = (work.right - work.left).max(200);
+    let mut permille = SCALE_PERMILLE.load(std::sync::atomic::Ordering::Relaxed);
+    let need_h = (WIN_H + 40) * permille / 1000;
+    let need_w = (WIN_W + 20) * permille / 1000;
+    if need_h > avail_h {
+        permille = permille * avail_h / need_h;
+    }
+    if need_w > avail_w {
+        permille = permille * avail_w / need_w;
+    }
+    SCALE_PERMILLE.store(permille.max(500), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Minimal fatal-error surface for startup failures that previously
+/// exited silently. MessageBoxW needs no registered classes, so it
+/// still works when class/control creation itself failed.
+fn fatal_box(message: &str) {
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("Bootra").as_ptr(),
+            0x0000_0010, // MB_OK | MB_ICONERROR
+        );
+    }
+}
+
+/// Post a boxed payload; on failure reclaim the box (no leak) and
+/// retry briefly for the operation result so the UI cannot wedge.
+fn post_boxed<T>(hwnd: usize, msg: u32, payload: T, retry: bool) {
+    let raw = Box::into_raw(Box::new(payload));
+    for attempt in 0..50 {
+        if unsafe { PostMessageW(hwnd as Hwnd, msg, 0, raw as Lparam) } != 0 {
+            return;
+        }
+        if !retry {
+            break;
+        }
+        if attempt == 49 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    unsafe { drop(Box::from_raw(raw)) };
+}
+
+// BGR-packed colors. White, near-black, muted gray, hairline, one accent.
+const COL_BG: u32 = 0x00FF_FFFF;
+const COL_INK: u32 = 0x0011_1111;
+const COL_MUTED: u32 = 0x0066_6666;
+const COL_FAINT: u32 = 0x0099_9999;
+const COL_LINE: u32 = 0x00E3_E3_E3;
+const COL_FIELD: u32 = 0x00F7_F7_F7;
+const COL_ACCENT: u32 = 0x0020_A0E8; // logo gold #E8A020
+const COL_ACCENT_SOFT: u32 = 0x00E0_F3FD; // pale gold #FDF3E0, selection tint
+
+static SCALE_PERMILLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1000);
+
+fn set_scale_dpi(dpi: u32) {
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    SCALE_PERMILLE.store(
+        (dpi as i32 * 1000) / 96,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+fn sc(v: i32) -> i32 {
+    let p = SCALE_PERMILLE.load(std::sync::atomic::Ordering::Relaxed);
+    if v >= 0 {
+        (v * p + 500) / 1000
+    } else {
+        (v * p - 500) / 1000
+    }
+}
+
+fn make_font(size: i32, weight: i32, face: &str) -> Hfont {
+    unsafe {
+        CreateFontW(
+            -sc(size),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET (non-Latin device names)
+            0,
+            0,
+            5, // CLEARTYPE_QUALITY
+            0,
+            wide(face).as_ptr(),
+        )
+    }
+}
+
+struct Fonts {
+    title: Hfont,
+    subtitle: Hfont,
+    label: Hfont,
+    normal: Hfont,
+    small: Hfont,
+    button: Hfont,
+    button_small: Hfont,
+    mono: Hfont,
+}
+
+impl Fonts {
+    fn create() -> Fonts {
+        Fonts {
+            title: make_font(22, 600, "Segoe UI"),
+            subtitle: make_font(13, 400, "Segoe UI"),
+            label: make_font(10, 400, "Consolas"),
+            normal: make_font(14, 400, "Segoe UI"),
+            small: make_font(12, 400, "Segoe UI"),
+            button: make_font(15, 600, "Segoe UI"),
+            button_small: make_font(13, 600, "Segoe UI"),
+            mono: make_font(11, 400, "Consolas"),
+        }
+    }
+    fn delete(&self) {
+        unsafe {
+            for f in [
+                self.title,
+                self.subtitle,
+                self.label,
+                self.normal,
+                self.small,
+                self.button,
+                self.button_small,
+                self.mono,
+            ] {
+                DeleteObject(f);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom modern controls (same layout/design, no Windows-default look):
+// dropdown (closed field + popup list), button, switch, log/text view.
+// They emulate the CB_*/BM_* messages the app already uses, so settings
+// wiring, defaults and safety logic are unchanged.
+// ---------------------------------------------------------------------------
+
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_CHAR: u32 = 0x0102;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_KILLFOCUS: u32 = 0x0008;
+const WM_ENABLE: u32 = 0x000A;
+const WM_GETDLGCODE: u32 = 0x0087;
+const WM_NCDESTROY: u32 = 0x0082;
+const WM_SETTEXT: u32 = 0x000C;
+const WM_GETTEXT: u32 = 0x000D;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+const DT_NOPREFIX: u32 = 0x0800;
+const EN_SETFOCUS: u32 = 0x0100;
+const EN_KILLFOCUS: u32 = 0x0200;
+const MSG_SET_KIND: u32 = WM_APP + 20;
+const MSG_LOG_APPEND: u32 = WM_APP + 21;
+const MSG_SET_WRAP: u32 = WM_APP + 22;
+const MSG_POPUP_INIT: u32 = WM_APP + 23;
+
+const COL_BORDER: u32 = 0x00D8_D8D8;
+const COL_BORDER_HOVER: u32 = 0x00B8_B8B8;
+const COL_HOVER_BG: u32 = 0x00F0_F0F0;
+const COL_ACCENT_DARK: u32 = 0x000A_7FC4; // darker gold #C47F0A (hover/pressed)
+const COL_DANGER: u32 = 0x0018_23B4; // RGB(180,35,24)
+const COL_DANGER_DARK: u32 = 0x0012_1B92; // RGB(146,27,18)
+const COL_SWITCH_OFF: u32 = 0x00CC_CCCC;
+const COL_THUMB: u32 = 0x00C4_C4C4;
+
+#[repr(C)]
+struct TrackMouse {
+    cb_size: u32,
+    flags: u32,
+    hwnd: Hwnd,
+    hover_time: u32,
+}
+
+fn read_wide(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while len < 100_000 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+fn client_rect(hwnd: Hwnd) -> Rect {
+    let mut rect = Rect::default();
+    unsafe { GetClientRect(hwnd, &mut rect) };
+    rect
+}
+
+fn track_leave(hwnd: Hwnd) {
+    let mut tm = TrackMouse {
+        cb_size: std::mem::size_of::<TrackMouse>() as u32,
+        flags: 0x0000_0002, // TME_LEAVE
+        hwnd,
+        hover_time: 0,
+    };
+    unsafe { TrackMouseEvent(&mut tm) };
+}
+
+fn draw_round(hdc: Hdc, rect: Rect, radius: i32, bg: u32, border: u32, border_w: i32) {
+    unsafe {
+        let brush = CreateSolidBrush(bg);
+        let pen = CreatePen(0, border_w.max(1), border);
+        let old_b = SelectObject(hdc, brush);
+        let old_p = SelectObject(hdc, pen);
+        let d = (radius * 2).max(2);
+        RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, d, d);
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+}
+
+fn draw_seg(hdc: Hdc, x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32) {
+    unsafe {
+        let pen = CreatePen(0, width.max(1), color);
+        let old = SelectObject(hdc, pen);
+        MoveToEx(hdc, x1, y1, std::ptr::null_mut());
+        LineTo(hdc, x2, y2);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+}
+
+fn text_in(hdc: Hdc, text: &str, mut rect: Rect, font: Hfont, color: u32, format: u32) {
+    unsafe {
+        // Restore the previous font afterwards: callers may delete a
+        // temporary font (button subtext) right after painting, and
+        // DeleteObject on a still-selected font fails and leaks it.
+        let old_font = if font.is_null() {
+            std::ptr::null_mut()
+        } else {
+            SelectObject(hdc, font)
+        };
+        SetTextColor(hdc, color);
+        SetBkMode(hdc, TRANSPARENT);
+        DrawTextW(
+            hdc,
+            wide(text).as_ptr(),
+            -1,
+            &mut rect,
+            format | DT_NOPREFIX,
+        );
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+    }
+}
+
+fn paint_begin(hwnd: Hwnd) -> (Hdc, PaintStruct) {
+    let mut ps = PaintStruct {
+        hdc: std::ptr::null_mut(),
+        f_erase: 0,
+        rc_paint: Rect::default(),
+        f_restore: 0,
+        f_inc_update: 0,
+        rgb_reserved: [0; 32],
+    };
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    (hdc, ps)
+}
+
+/// Invalidate only the thin progress track (logical y 542..545).
+/// The busy timer fires every 120 ms; invalidating the whole
+/// window there repainted every label and the logo each tick,
+/// which looked like the window shaking/flickering during a
+/// format. Controls repaint themselves on enable/disable.
+fn invalidate_progress(hwnd: Hwnd) {
+    let rect = Rect {
+        left: sc(MARGIN),
+        top: sc(540),
+        right: sc(MARGIN + CONTENT_W),
+        bottom: sc(547),
+    };
+    unsafe { InvalidateRect(hwnd, &rect, 0) };
+}
+
+fn notify_parent(hwnd: Hwnd, code: u32) {
+    unsafe {
+        let parent = GetParent(hwnd);
+        if !parent.is_null() {
+            let id = GetDlgCtrlID(hwnd) as usize & 0xFFFF;
+            SendMessageW(
+                parent,
+                WM_COMMAND,
+                (code as usize) << 16 | id,
+                hwnd as Lparam,
+            );
+        }
+    }
+}
+
+fn state_of<T>(hwnd: Hwnd) -> *mut T {
+    unsafe { GetWindowLongPtrW(hwnd, -21) as *mut T }
+}
+
+fn ensure_state<T: Default>(hwnd: Hwnd) -> *mut T {
+    let ptr = state_of::<T>(hwnd);
+    if !ptr.is_null() {
+        return ptr;
+    }
+    let boxed = Box::into_raw(Box::new(T::default()));
+    unsafe { SetWindowLongPtrW(hwnd, -21, boxed as isize) };
+    boxed
+}
+
+fn free_state<T>(hwnd: Hwnd) {
+    let ptr = state_of::<T>(hwnd);
+    if !ptr.is_null() {
+        unsafe {
+            SetWindowLongPtrW(hwnd, -21, 0);
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+// --- Dropdown ---------------------------------------------------------------
+
+#[derive(Default)]
+struct DropState {
+    items: Vec<String>,
+    sel: i32,
+    font: usize,
+    hover: bool,
+    focused: bool,
+    open: bool,
+    popup: usize,
+}
+
+impl DropState {
+    fn font(&self) -> Hfont {
+        self.font as Hfont
+    }
+}
+
+fn drop_set_sel(hwnd: Hwnd, st: &mut DropState, index: i32, notify: bool) {
+    if st.items.is_empty() {
+        st.sel = -1;
+        return;
+    }
+    let clamped = index.clamp(0, st.items.len() as i32 - 1);
+    if clamped != st.sel {
+        st.sel = clamped;
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        if notify {
+            notify_parent(hwnd, CBN_SELCHANGE);
+        }
+    }
+}
+
+fn drop_close_popup(hwnd: Hwnd, st: &mut DropState, refocus: bool) {
+    if st.popup != 0 {
+        let popup = st.popup as Hwnd;
+        st.popup = 0;
+        st.open = false;
+        unsafe {
+            if GetCapture() == popup {
+                ReleaseCapture();
+            }
+            if IsWindow(popup) != 0 {
+                DestroyWindow(popup);
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            if refocus {
+                SetFocus(hwnd);
+            }
+        }
+    } else {
+        st.open = false;
+    }
+}
+
+fn drop_open_popup(hwnd: Hwnd, st: &mut DropState) {
+    if st.items.is_empty() || st.open {
+        return;
+    }
+    unsafe {
+        let mut rect = Rect::default();
+        GetWindowRect(hwnd, &mut rect);
+        let width = rect.right - rect.left;
+        let item_h = sc(36);
+        let visible = (st.items.len() as i32).min(8);
+        let height = visible * item_h + sc(8);
+        let work = work_area();
+        let mut y = rect.bottom + sc(4);
+        if y + height > work.bottom && rect.top - sc(4) - height >= work.top {
+            y = rect.top - sc(4) - height;
+        }
+        let popup = CreateWindowExW(
+            0x0000_0008, // WS_EX_TOPMOST
+            wide("BootraPopup").as_ptr(),
+            wide("").as_ptr(),
+            WS_POPUP,
+            rect.left,
+            y,
+            width,
+            height,
+            hwnd,
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        if popup.is_null() {
+            return;
+        }
+        let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, sc(8), sc(8));
+        if !rgn.is_null() && SetWindowRgn(popup, rgn, 1) == 0 {
+            // Ownership passes to the system only on success.
+            DeleteObject(rgn);
+        }
+        let init = Box::into_raw(Box::new(PopupInit {
+            owner: hwnd as usize,
+            items: st.items.clone(),
+            sel: st.sel,
+            font: st.font,
+        }));
+        SendMessageW(popup, MSG_POPUP_INIT, 0, init as Lparam);
+        st.popup = popup as usize;
+        st.open = true;
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        ShowWindow(popup, SW_SHOW);
+        UpdateWindow(popup);
+        SetFocus(popup);
+        SetCapture(popup);
+    }
+}
+
+extern "system" fn drop_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let st = state_of::<DropState>(hwnd);
+            if !st.is_null() && (*st).popup != 0 {
+                let popup = (*st).popup as Hwnd;
+                if IsWindow(popup) != 0 {
+                    DestroyWindow(popup);
+                }
+            }
+            free_state::<DropState>(hwnd);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        let st = &mut *ensure_state::<DropState>(hwnd);
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_GETDLGCODE => 0x0001 | 0x0080, // WANTARROWS | WANTCHARS
+            WM_SETFONT => {
+                st.font = w;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            CB_ADDSTRING => {
+                st.items.push(read_wide(l as *const u16));
+                if st.sel < 0 {
+                    st.sel = 0;
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                (st.items.len() - 1) as Lresult
+            }
+            CB_RESETCONTENT => {
+                drop_close_popup(hwnd, st, false);
+                st.items.clear();
+                st.sel = -1;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            CB_GETCURSEL => st.sel as Lresult,
+            CB_SETCURSEL => {
+                if st.items.is_empty() || (w as i32) < 0 {
+                    st.sel = -1;
+                } else {
+                    st.sel = (w as i32).clamp(0, st.items.len() as i32 - 1);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                st.sel as Lresult
+            }
+            CB_GETLBTEXTLEN => match st.items.get(w) {
+                Some(t) => t.encode_utf16().count() as Lresult,
+                None => -1,
+            },
+            CB_GETLBTEXT => match st.items.get(w) {
+                Some(t) => {
+                    let units: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), l as *mut u16, units.len());
+                    (units.len() - 1) as Lresult
+                }
+                None => -1,
+            },
+            WM_PAINT => {
+                let (hdc, ps) = paint_begin(hwnd);
+                let rect = client_rect(hwnd);
+                let enabled = IsWindowEnabled(hwnd) != 0;
+                // Clear corners to the window background first.
+                let brush = CreateSolidBrush(COL_BG);
+                FillRect(hdc, &rect, brush);
+                DeleteObject(brush);
+                let border = if !enabled {
+                    COL_LINE
+                } else if st.focused || st.open {
+                    COL_ACCENT
+                } else if st.hover {
+                    COL_BORDER_HOVER
+                } else {
+                    COL_BORDER
+                };
+                let bg = if enabled { COL_BG } else { COL_FIELD };
+                let field = Rect {
+                    right: rect.right - 1,
+                    bottom: rect.bottom - 1,
+                    ..rect
+                };
+                draw_round(
+                    hdc,
+                    field,
+                    sc(8),
+                    bg,
+                    border,
+                    if st.focused || st.open { 2 } else { 1 },
+                );
+                let text = if st.sel >= 0 {
+                    st.items.get(st.sel as usize).cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let text_rect = Rect {
+                    left: rect.left + sc(12),
+                    top: rect.top,
+                    right: rect.right - sc(34),
+                    bottom: rect.bottom,
+                };
+                text_in(
+                    hdc,
+                    &text,
+                    text_rect,
+                    st.font(),
+                    if enabled { COL_INK } else { COL_FAINT },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                // Chevron.
+                let cx = rect.right - sc(20);
+                let cy = (rect.top + rect.bottom) / 2;
+                let color = if enabled { COL_MUTED } else { COL_FAINT };
+                let (dy1, dy2) = if st.open {
+                    (sc(2), -sc(3))
+                } else {
+                    (-sc(2), sc(3))
+                };
+                draw_seg(hdc, cx - sc(5), cy + dy1, cx, cy + dy2, color, sc(2).max(1));
+                draw_seg(hdc, cx, cy + dy2, cx + sc(5), cy + dy1, color, sc(2).max(1));
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_MOUSEMOVE => {
+                if !st.hover {
+                    st.hover = true;
+                    track_leave(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                st.hover = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                if IsWindowEnabled(hwnd) == 0 {
+                    return 0;
+                }
+                SetFocus(hwnd);
+                if st.open {
+                    drop_close_popup(hwnd, st, false);
+                } else {
+                    drop_open_popup(hwnd, st);
+                }
+                0
+            }
+            WM_SETFOCUS => {
+                st.focused = true;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KILLFOCUS => {
+                st.focused = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_ENABLE => {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // Alt combos belong to the system (Alt+F4 closes,
+                // Alt+Space opens the system menu, Alt+Enter is not
+                // activation): only Alt+Down/Up drive the dropdown,
+                // everything else goes to DefWindowProc.
+                let alt = msg == WM_SYSKEYDOWN || (l >> 29) & 1 != 0 || GetKeyState(0x12) < 0;
+                if alt {
+                    return match w as u32 {
+                        0x28 => {
+                            drop_open_popup(hwnd, st);
+                            0
+                        }
+                        0x26 => {
+                            drop_close_popup(hwnd, st, true);
+                            0
+                        }
+                        _ => DefWindowProcW(hwnd, msg, w, l),
+                    };
+                }
+                match w as u32 {
+                    0x20 | 0x0D | 0x73 => {
+                        // Space / Enter / F4; ignore auto-repeat so a
+                        // held key does not flap the popup open/closed.
+                        if (l >> 30) & 1 == 0 {
+                            if st.open {
+                                drop_close_popup(hwnd, st, true);
+                            } else {
+                                drop_open_popup(hwnd, st);
+                            }
+                        }
+                        0
+                    }
+                    0x28 => {
+                        drop_set_sel(hwnd, st, st.sel + 1, true);
+                        0
+                    }
+                    0x26 => {
+                        drop_set_sel(hwnd, st, st.sel - 1, true);
+                        0
+                    }
+                    0x24 => {
+                        drop_set_sel(hwnd, st, 0, true);
+                        0
+                    }
+                    0x23 => {
+                        drop_set_sel(hwnd, st, st.items.len() as i32 - 1, true);
+                        0
+                    }
+                    _ => DefWindowProcW(hwnd, msg, w, l),
+                }
+            }
+            WM_CHAR => {
+                let ch = char::from_u32(w as u32)
+                    .unwrap_or('\0')
+                    .to_lowercase()
+                    .next()
+                    .unwrap_or('\0');
+                if ch.is_alphanumeric() && !st.items.is_empty() {
+                    let start = (st.sel + 1).max(0) as usize;
+                    for offset in 0..st.items.len() {
+                        let idx = (start + offset) % st.items.len();
+                        if st.items[idx].to_lowercase().starts_with(ch) {
+                            drop_set_sel(hwnd, st, idx as i32, true);
+                            break;
+                        }
+                    }
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+// --- Dropdown popup list ------------------------------------------------------
+
+struct PopupInit {
+    owner: usize,
+    items: Vec<String>,
+    sel: i32,
+    font: usize,
+}
+
+#[derive(Default)]
+struct PopupState {
+    owner: usize,
+    items: Vec<String>,
+    sel: i32,
+    hover: i32,
+    scroll: i32,
+    font: usize,
+    drag_thumb: bool,
+    drag_dy: i32,
+}
+
+impl PopupState {
+    fn visible(&self, hwnd: Hwnd) -> i32 {
+        let rect = client_rect(hwnd);
+        (((rect.bottom - rect.top) - sc(8)) / sc(36).max(1)).max(1)
+    }
+    fn max_scroll(&self, hwnd: Hwnd) -> i32 {
+        (self.items.len() as i32 - self.visible(hwnd)).max(0)
+    }
+    fn ensure_hover_visible(&mut self, hwnd: Hwnd) {
+        let visible = self.visible(hwnd);
+        if self.hover < self.scroll {
+            self.scroll = self.hover;
+        } else if self.hover >= self.scroll + visible {
+            self.scroll = self.hover - visible + 1;
+        }
+        self.scroll = self.scroll.clamp(0, self.max_scroll(hwnd));
+    }
+}
+
+fn popup_finish(hwnd: Hwnd, st: &PopupState, choose: bool) {
+    unsafe {
+        let owner = st.owner as Hwnd;
+        let hover = st.hover;
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+        // Detach from the owner state before destroying ourselves.
+        if !owner.is_null() && IsWindow(owner) != 0 {
+            let ost = state_of::<DropState>(owner);
+            if !ost.is_null() {
+                (*ost).popup = 0;
+                (*ost).open = false;
+                InvalidateRect(owner, std::ptr::null(), 0);
+            }
+        }
+        DestroyWindow(hwnd);
+        if !owner.is_null() && IsWindow(owner) != 0 {
+            SetFocus(owner);
+            if choose && hover >= 0 {
+                let ost = state_of::<DropState>(owner);
+                if !ost.is_null() {
+                    drop_set_sel(owner, &mut *ost, hover, true);
+                }
+            }
+        }
+    }
+}
+
+extern "system" fn popup_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            free_state::<PopupState>(hwnd);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        let st = &mut *ensure_state::<PopupState>(hwnd);
+        match msg {
+            WM_ERASEBKGND => 1,
+            MSG_POPUP_INIT => {
+                let init = *Box::from_raw(l as *mut PopupInit);
+                st.owner = init.owner;
+                st.items = init.items;
+                st.sel = init.sel;
+                st.hover = init.sel.max(0);
+                st.font = init.font;
+                st.ensure_hover_visible(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_PAINT => {
+                let (hdc, ps) = paint_begin(hwnd);
+                let rect = client_rect(hwnd);
+                let brush = CreateSolidBrush(COL_BG);
+                FillRect(hdc, &rect, brush);
+                DeleteObject(brush);
+                let frame = Rect {
+                    right: rect.right - 1,
+                    bottom: rect.bottom - 1,
+                    ..rect
+                };
+                draw_round(hdc, frame, sc(8), COL_BG, COL_BORDER, 1);
+                let item_h = sc(36);
+                let visible = st.visible(hwnd);
+                let scrollable = st.items.len() as i32 > visible;
+                let text_right = rect.right - if scrollable { sc(18) } else { sc(30) };
+                for row in 0..visible {
+                    let idx = st.scroll + row;
+                    if idx < 0 || idx as usize >= st.items.len() {
+                        break;
+                    }
+                    let top = rect.top + sc(4) + row * item_h;
+                    let item_rect = Rect {
+                        left: rect.left + sc(4),
+                        top,
+                        right: rect.right - sc(4) - if scrollable { sc(8) } else { 0 },
+                        bottom: top + item_h,
+                    };
+                    if idx == st.hover {
+                        draw_round(
+                            hdc,
+                            item_rect,
+                            sc(6),
+                            if idx == st.sel {
+                                COL_ACCENT_SOFT
+                            } else {
+                                COL_HOVER_BG
+                            },
+                            if idx == st.sel {
+                                COL_ACCENT_SOFT
+                            } else {
+                                COL_HOVER_BG
+                            },
+                            1,
+                        );
+                    } else if idx == st.sel {
+                        draw_round(hdc, item_rect, sc(6), COL_ACCENT_SOFT, COL_ACCENT_SOFT, 1);
+                    }
+                    if idx == st.sel {
+                        // Accent bar + check on the right.
+                        let bar = Rect {
+                            left: item_rect.left,
+                            top: top + sc(8),
+                            right: item_rect.left + sc(3),
+                            bottom: top + item_h - sc(8),
+                        };
+                        let b = CreateSolidBrush(COL_ACCENT);
+                        FillRect(hdc, &bar, b);
+                        DeleteObject(b);
+                        let cx = rect.right - sc(20) - if scrollable { sc(8) } else { 0 };
+                        let cy = top + item_h / 2;
+                        draw_seg(
+                            hdc,
+                            cx - sc(5),
+                            cy,
+                            cx - sc(1),
+                            cy + sc(4),
+                            COL_ACCENT,
+                            sc(2).max(1),
+                        );
+                        draw_seg(
+                            hdc,
+                            cx - sc(1),
+                            cy + sc(4),
+                            cx + sc(6),
+                            cy - sc(5),
+                            COL_ACCENT,
+                            sc(2).max(1),
+                        );
+                    }
+                    let text_rect = Rect {
+                        left: rect.left + sc(14),
+                        top,
+                        right: text_right,
+                        bottom: top + item_h,
+                    };
+                    text_in(
+                        hdc,
+                        &st.items[idx as usize],
+                        text_rect,
+                        st.font as Hfont,
+                        COL_INK,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+                if scrollable {
+                    let track_top = rect.top + sc(6);
+                    let track_h = (rect.bottom - rect.top) - sc(12);
+                    let thumb_h = (track_h * visible / st.items.len() as i32).max(sc(24));
+                    let max_scroll = st.max_scroll(hwnd).max(1);
+                    let thumb_y = track_top + (track_h - thumb_h) * st.scroll / max_scroll;
+                    let thumb = Rect {
+                        left: rect.right - sc(10),
+                        top: thumb_y,
+                        right: rect.right - sc(5),
+                        bottom: thumb_y + thumb_h,
+                    };
+                    draw_round(hdc, thumb, sc(2), COL_THUMB, COL_THUMB, 1);
+                }
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_MOUSEMOVE => {
+                let x = (l & 0xFFFF) as i16 as i32;
+                let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+                let rect = client_rect(hwnd);
+                if st.drag_thumb {
+                    let visible = st.visible(hwnd);
+                    let track_top = rect.top + sc(6);
+                    let track_h = (rect.bottom - rect.top) - sc(12);
+                    let thumb_h = (track_h * visible / st.items.len().max(1) as i32).max(sc(24));
+                    let span = (track_h - thumb_h).max(1);
+                    let pos = (y - st.drag_dy - track_top).clamp(0, span);
+                    st.scroll = pos * st.max_scroll(hwnd) / span;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    return 0;
+                }
+                if x >= rect.left && x < rect.right && y >= rect.top + sc(4) {
+                    let row = (y - rect.top - sc(4)) / sc(36).max(1);
+                    // Bottom padding must not select an invisible row.
+                    if row >= st.visible(hwnd) {
+                        return 0;
+                    }
+                    let idx = st.scroll + row;
+                    if idx >= 0 && (idx as usize) < st.items.len() && idx != st.hover {
+                        st.hover = idx;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let x = (l & 0xFFFF) as i16 as i32;
+                let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+                let rect = client_rect(hwnd);
+                let inside = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+                if !inside {
+                    popup_finish(hwnd, st, false);
+                    return 0;
+                }
+                let visible = st.visible(hwnd);
+                if st.items.len() as i32 > visible && x >= rect.right - sc(14) {
+                    let track_top = rect.top + sc(6);
+                    let track_h = (rect.bottom - rect.top) - sc(12);
+                    let thumb_h = (track_h * visible / st.items.len() as i32).max(sc(24));
+                    let max_scroll = st.max_scroll(hwnd).max(1);
+                    let thumb_y = track_top + (track_h - thumb_h) * st.scroll / max_scroll;
+                    if y >= thumb_y && y < thumb_y + thumb_h {
+                        st.drag_thumb = true;
+                        st.drag_dy = y - thumb_y;
+                    } else {
+                        st.scroll = (st.scroll + if y < thumb_y { -visible } else { visible })
+                            .clamp(0, st.max_scroll(hwnd));
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                if y < rect.top + sc(4) {
+                    return 0; // top padding selects nothing
+                }
+                let row = (y - rect.top - sc(4)) / sc(36).max(1);
+                // Bottom padding must not select an invisible row.
+                if row < 0 || row >= visible {
+                    return 0;
+                }
+                let idx = st.scroll + row;
+                if idx >= 0 && (idx as usize) < st.items.len() {
+                    st.hover = idx;
+                    popup_finish(hwnd, st, true);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                st.drag_thumb = false;
+                0
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
+                let step = if delta > 0 { -1 } else { 1 };
+                st.scroll = (st.scroll + step).clamp(0, st.max_scroll(hwnd));
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_CLOSE | WM_DESTROY => {
+                // Destroyed outside popup_finish (e.g. Alt+F4 via
+                // DefWindowProc): detach the owner state so the
+                // dropdown does not keep a stale popup/open flag.
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                let owner = st.owner as Hwnd;
+                if !owner.is_null() && IsWindow(owner) != 0 {
+                    let ost = state_of::<DropState>(owner);
+                    if !ost.is_null() && (*ost).popup == hwnd as usize {
+                        (*ost).popup = 0;
+                        (*ost).open = false;
+                        InvalidateRect(owner, std::ptr::null(), 0);
+                    }
+                }
+                if msg == WM_CLOSE {
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // Alt combos (Alt+F4/Alt+Space/Alt+Enter) are the
+                // system's, never popup activation.
+                if msg == WM_SYSKEYDOWN || (l >> 29) & 1 != 0 {
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+                match w as u32 {
+                    0x1B => popup_finish(hwnd, st, false),
+                    0x0D | 0x20 => {
+                        if (l >> 30) & 1 == 0 {
+                            popup_finish(hwnd, st, true);
+                        }
+                    }
+                    0x28 => {
+                        st.hover = (st.hover + 1).min(st.items.len() as i32 - 1);
+                        st.ensure_hover_visible(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    0x26 => {
+                        st.hover = (st.hover - 1).max(0);
+                        st.ensure_hover_visible(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    0x24 => {
+                        st.hover = 0;
+                        st.ensure_hover_visible(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    0x23 => {
+                        st.hover = st.items.len() as i32 - 1;
+                        st.ensure_hover_visible(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    0x21 => {
+                        st.hover = (st.hover - st.visible(hwnd)).max(0);
+                        st.ensure_hover_visible(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    0x22 => {
+                        st.hover = (st.hover + st.visible(hwnd)).min(st.items.len() as i32 - 1);
+                        st.ensure_hover_visible(hwnd);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    _ => return DefWindowProcW(hwnd, msg, w, l),
+                }
+                0
+            }
+            WM_CHAR => {
+                let ch = char::from_u32(w as u32)
+                    .unwrap_or('\0')
+                    .to_lowercase()
+                    .next()
+                    .unwrap_or('\0');
+                if ch.is_alphanumeric() && !st.items.is_empty() {
+                    let start = (st.hover + 1).max(0) as usize;
+                    for offset in 0..st.items.len() {
+                        let idx = (start + offset) % st.items.len();
+                        if st.items[idx].to_lowercase().starts_with(ch) {
+                            st.hover = idx as i32;
+                            st.ensure_hover_visible(hwnd);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                            break;
+                        }
+                    }
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+// --- Button -------------------------------------------------------------------
+
+struct ButtonState {
+    text: String,
+    font: usize,
+    kind: i32, // -1 derive from id, 0 secondary, 1 primary, 2 danger, 3 ghost, 4 quiet
+    hover: bool,
+    pressed: bool,
+    focused: bool,
+}
+
+impl Default for ButtonState {
+    fn default() -> Self {
+        ButtonState {
+            text: String::new(),
+            font: 0,
+            kind: -1,
+            hover: false,
+            pressed: false,
+            focused: false,
+        }
+    }
+}
+
+impl ButtonState {
+    fn kind_of(&self, hwnd: Hwnd) -> i32 {
+        if self.kind >= 0 {
+            return self.kind;
+        }
+        match unsafe { GetDlgCtrlID(hwnd) } {
+            ID_PREPARE | ID_MODAL_OK => 1,
+            ID_ABOUT => 3,
+            ID_REFRESH => 4,
+            _ => 0,
+        }
+    }
+}
+
+extern "system" fn button_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            free_state::<ButtonState>(hwnd);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        let st = &mut *ensure_state::<ButtonState>(hwnd);
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_GETDLGCODE => 0x2000, // BUTTON; arrows stay dialog navigation
+            WM_SETTEXT => {
+                st.text = read_wide(l as *const u16);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                1
+            }
+            WM_GETTEXT => {
+                let units: Vec<u16> = st.text.encode_utf16().chain(std::iter::once(0)).collect();
+                let n = units.len().min(w);
+                if n > 0 {
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), l as *mut u16, n);
+                }
+                n.saturating_sub(1) as Lresult
+            }
+            WM_SETFONT => {
+                st.font = w;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            MSG_SET_KIND => {
+                st.kind = w as i32;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_PAINT => {
+                let (hdc, ps) = paint_begin(hwnd);
+                let rect = client_rect(hwnd);
+                let brush = CreateSolidBrush(COL_BG);
+                FillRect(hdc, &rect, brush);
+                DeleteObject(brush);
+                let enabled = IsWindowEnabled(hwnd) != 0;
+                let kind = st.kind_of(hwnd);
+                let (bg, fg, border) = if !enabled {
+                    if kind == 3 {
+                        (COL_BG, COL_FAINT, COL_BG)
+                    } else {
+                        (COL_FIELD, COL_FAINT, COL_LINE)
+                    }
+                } else if kind == 1 {
+                    let c = if st.pressed || st.hover {
+                        COL_ACCENT_DARK
+                    } else {
+                        COL_ACCENT
+                    };
+                    (c, COL_INK, c)
+                } else if kind == 2 {
+                    let c = if st.pressed || st.hover {
+                        COL_DANGER_DARK
+                    } else {
+                        COL_DANGER
+                    };
+                    (c, COL_BG, c)
+                } else if kind == 3 {
+                    (COL_BG, if st.hover { COL_INK } else { COL_MUTED }, COL_BG)
+                } else if kind == 4 {
+                    // Quiet subordinate action (Refresh): muted label,
+                    // hairline border, never competes with the field.
+                    if st.pressed {
+                        (COL_HOVER_BG, COL_INK, COL_BORDER_HOVER)
+                    } else if st.hover {
+                        (COL_FIELD, COL_INK, COL_BORDER_HOVER)
+                    } else {
+                        (COL_BG, COL_MUTED, COL_BORDER)
+                    }
+                } else if st.pressed {
+                    (COL_HOVER_BG, COL_INK, COL_BORDER_HOVER)
+                } else if st.hover {
+                    (COL_FIELD, COL_INK, COL_BORDER_HOVER)
+                } else {
+                    (COL_BG, COL_INK, COL_BORDER)
+                };
+                let field = Rect {
+                    right: rect.right - 1,
+                    bottom: rect.bottom - 1,
+                    ..rect
+                };
+                if kind != 3 {
+                    draw_round(hdc, field, sc(8), bg, border, 1);
+                }
+                if st.focused && enabled {
+                    let ring = Rect {
+                        left: rect.left + sc(3),
+                        top: rect.top + sc(3),
+                        right: rect.right - sc(3) - 1,
+                        bottom: rect.bottom - sc(3) - 1,
+                    };
+                    let ring_color = if kind == 1 {
+                        COL_INK
+                    } else if kind == 2 {
+                        COL_BG
+                    } else {
+                        COL_ACCENT
+                    };
+                    // Outline only: draw with bg-colored fill would hide
+                    // the label, so use a hollow pen rectangle.
+                    let pen = CreatePen(0, 1, ring_color);
+                    let old_p = SelectObject(hdc, pen);
+                    let old_b = SelectObject(hdc, GetStockObject(5)); // NULL_BRUSH
+                    RoundRect(
+                        hdc,
+                        ring.left,
+                        ring.top,
+                        ring.right,
+                        ring.bottom,
+                        sc(10),
+                        sc(10),
+                    );
+                    SelectObject(hdc, old_b);
+                    SelectObject(hdc, old_p);
+                    DeleteObject(pen);
+                }
+                let mut text_rect = rect;
+                if kind != 3 {
+                    // Consistent label padding; text never touches the
+                    // border or focus ring, even when ellipsized.
+                    text_rect.left += sc(16);
+                    text_rect.right -= sc(16);
+                }
+                if st.pressed && enabled {
+                    text_rect.top += 1;
+                    text_rect.bottom += 1;
+                }
+                let align = if kind == 3 { DT_RIGHT } else { DT_CENTER };
+                if let Some((main, sub)) = st.text.clone().split_once('\n') {
+                    // Two-part label (secondary action): main line in
+                    // the button font, subtext smaller and muted so
+                    // the hierarchy reads at a glance.
+                    let cy = (text_rect.top + text_rect.bottom) / 2;
+                    let main_rect = Rect {
+                        top: cy - sc(19),
+                        bottom: cy + sc(1),
+                        ..text_rect
+                    };
+                    text_in(
+                        hdc,
+                        main,
+                        main_rect,
+                        st.font as Hfont,
+                        fg,
+                        align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let sub_font = make_font(11, 400, "Segoe UI");
+                    let sub_color = if !enabled {
+                        COL_FAINT
+                    } else if kind == 1 || kind == 2 {
+                        COL_BG
+                    } else {
+                        COL_MUTED
+                    };
+                    let sub_rect = Rect {
+                        top: cy + sc(1),
+                        bottom: cy + sc(17),
+                        ..text_rect
+                    };
+                    text_in(
+                        hdc,
+                        sub,
+                        sub_rect,
+                        sub_font,
+                        sub_color,
+                        align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    DeleteObject(sub_font);
+                } else {
+                    text_in(
+                        hdc,
+                        &st.text.clone(),
+                        text_rect,
+                        st.font as Hfont,
+                        fg,
+                        align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_MOUSEMOVE => {
+                if !st.hover {
+                    st.hover = true;
+                    track_leave(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                st.hover = false;
+                st.pressed = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                if IsWindowEnabled(hwnd) != 0 {
+                    SetFocus(hwnd);
+                    st.pressed = true;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let was = st.pressed;
+                st.pressed = false;
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                let x = (l & 0xFFFF) as i16 as i32;
+                let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+                let rect = client_rect(hwnd);
+                if was
+                    && IsWindowEnabled(hwnd) != 0
+                    && x >= rect.left
+                    && x < rect.right
+                    && y >= rect.top
+                    && y < rect.bottom
+                {
+                    notify_parent(hwnd, BN_CLICKED);
+                }
+                0
+            }
+            WM_SETFOCUS => {
+                st.focused = true;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KILLFOCUS => {
+                st.focused = false;
+                st.pressed = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_ENABLE => {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KEYDOWN => {
+                if w == 0x20 || w == 0x0D {
+                    // Ignore auto-repeat: a held key activates once.
+                    if (l >> 30) & 1 == 0 && IsWindowEnabled(hwnd) != 0 {
+                        st.pressed = true;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        notify_parent(hwnd, BN_CLICKED);
+                        st.pressed = false;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, w, l)
+                }
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+// --- Switch (checkbox) --------------------------------------------------------
+
+#[derive(Default)]
+struct CheckState {
+    text: String,
+    font: usize,
+    checked: bool,
+    hover: bool,
+    focused: bool,
+    // Settings-row mode: the parent paints the label in its label
+    // column and this control is just the switch in the control
+    // column, so the text is kept but not drawn here.
+    hide_text: bool,
+}
+
+extern "system" fn check_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            free_state::<CheckState>(hwnd);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        let st = &mut *ensure_state::<CheckState>(hwnd);
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_GETDLGCODE => 0x0001 | 0x0080,
+            WM_SETTEXT => {
+                st.text = read_wide(l as *const u16);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                1
+            }
+            WM_SETFONT => {
+                st.font = w;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            BM_GETCHECK => {
+                if st.checked {
+                    1
+                } else {
+                    0
+                }
+            }
+            BM_SETCHECK => {
+                st.checked = w != 0;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            MSG_SET_KIND => {
+                st.hide_text = w != 0;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_PAINT => {
+                let (hdc, ps) = paint_begin(hwnd);
+                let rect = client_rect(hwnd);
+                let brush = CreateSolidBrush(COL_BG);
+                FillRect(hdc, &rect, brush);
+                DeleteObject(brush);
+                let enabled = IsWindowEnabled(hwnd) != 0;
+                let cy = (rect.top + rect.bottom) / 2;
+                let pill = Rect {
+                    left: rect.left + sc(1),
+                    top: cy - sc(10),
+                    right: rect.left + sc(37),
+                    bottom: cy + sc(10) - 1,
+                };
+                let track = if !enabled {
+                    COL_LINE
+                } else if st.checked {
+                    if st.hover {
+                        COL_ACCENT_DARK
+                    } else {
+                        COL_ACCENT
+                    }
+                } else if st.hover {
+                    COL_BORDER_HOVER
+                } else {
+                    COL_SWITCH_OFF
+                };
+                draw_round(hdc, pill, sc(10), track, track, 1);
+                let knob_cx = if st.checked {
+                    pill.right - sc(10)
+                } else {
+                    pill.left + sc(10)
+                };
+                let knob = Rect {
+                    left: knob_cx - sc(7),
+                    top: cy - sc(7),
+                    right: knob_cx + sc(7),
+                    bottom: cy + sc(7),
+                };
+                let kb = CreateSolidBrush(COL_BG);
+                let kp = CreatePen(0, 1, COL_BG);
+                let old_b = SelectObject(hdc, kb);
+                let old_p = SelectObject(hdc, kp);
+                Ellipse(hdc, knob.left, knob.top, knob.right, knob.bottom);
+                SelectObject(hdc, old_b);
+                SelectObject(hdc, old_p);
+                DeleteObject(kb);
+                DeleteObject(kp);
+                if st.focused && enabled {
+                    let ring = Rect {
+                        left: pill.left - sc(3),
+                        top: pill.top - sc(3),
+                        right: pill.right + sc(3),
+                        bottom: pill.bottom + sc(3),
+                    };
+                    let pen = CreatePen(0, 1, COL_ACCENT);
+                    let old_p = SelectObject(hdc, pen);
+                    let old_b = SelectObject(hdc, GetStockObject(5));
+                    RoundRect(
+                        hdc,
+                        ring.left,
+                        ring.top,
+                        ring.right,
+                        ring.bottom,
+                        sc(26),
+                        sc(26),
+                    );
+                    SelectObject(hdc, old_b);
+                    SelectObject(hdc, old_p);
+                    DeleteObject(pen);
+                }
+                if !st.hide_text {
+                    let text_rect = Rect {
+                        left: rect.left + sc(46),
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    };
+                    text_in(
+                        hdc,
+                        &st.text.clone(),
+                        text_rect,
+                        st.font as Hfont,
+                        if enabled { COL_INK } else { COL_FAINT },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_MOUSEMOVE => {
+                if !st.hover {
+                    st.hover = true;
+                    track_leave(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                st.hover = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                if IsWindowEnabled(hwnd) != 0 {
+                    SetFocus(hwnd);
+                    st.checked = !st.checked;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    notify_parent(hwnd, BN_CLICKED);
+                }
+                0
+            }
+            WM_SETFOCUS => {
+                st.focused = true;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KILLFOCUS => {
+                st.focused = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_ENABLE => {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KEYDOWN => {
+                if w == 0x20 || w == 0x0D {
+                    // Ignore auto-repeat: a held key toggles once.
+                    if (l >> 30) & 1 == 0 && IsWindowEnabled(hwnd) != 0 {
+                        st.checked = !st.checked;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        notify_parent(hwnd, BN_CLICKED);
+                    }
+                    0
+                } else if w == 0x25 || w == 0x27 {
+                    // Left / Right set the switch directly.
+                    if IsWindowEnabled(hwnd) != 0 {
+                        let target = w == 0x27;
+                        if st.checked != target {
+                            st.checked = target;
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                            notify_parent(hwnd, BN_CLICKED);
+                        }
+                    }
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, w, l)
+                }
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+// --- Log / read-only text view -------------------------------------------------
+
+#[derive(Default)]
+struct LogState {
+    lines: Vec<String>,
+    font: usize,
+    scroll: i32,
+    wrap: bool,
+    focused: bool,
+    wrapped: Vec<String>,
+    wrapped_width: i32,
+    drag_thumb: bool,
+    drag_dy: i32,
+}
+
+impl LogState {
+    fn line_height(&self) -> i32 {
+        if self.wrap {
+            sc(20)
+        } else {
+            sc(16)
+        }
+    }
+    fn visible(&self, hwnd: Hwnd) -> i32 {
+        let rect = client_rect(hwnd);
+        (((rect.bottom - rect.top) - sc(12)) / self.line_height().max(1)).max(1)
+    }
+    fn display_lines(&mut self, hwnd: Hwnd, hdc: Hdc) -> Vec<String> {
+        if !self.wrap {
+            return self.lines.clone();
+        }
+        let rect = client_rect(hwnd);
+        let width = (rect.right - rect.left) - sc(36);
+        if self.wrapped_width == width && !self.wrapped.is_empty() {
+            return self.wrapped.clone();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for para in &self.lines {
+            if para.is_empty() {
+                out.push(String::new());
+                continue;
+            }
+            let mut current = String::new();
+            for word in para.split(' ') {
+                let candidate = if current.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{current} {word}")
+                };
+                if measure_text(hdc, self.font as Hfont, &candidate) <= width || current.is_empty()
+                {
+                    current = candidate;
+                } else {
+                    out.push(current);
+                    current = word.to_string();
+                }
+                // Hard-split a single over-long word.
+                while measure_text(hdc, self.font as Hfont, &current) > width
+                    && current.chars().count() > 1
+                {
+                    let mut cut = current.len();
+                    while cut > 1 && measure_text(hdc, self.font as Hfont, &current[..cut]) > width
+                    {
+                        cut -= 1;
+                        while cut > 1 && !current.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                    }
+                    out.push(current[..cut].to_string());
+                    current = current[cut..].to_string();
+                }
+            }
+            out.push(current);
+        }
+        self.wrapped = out.clone();
+        self.wrapped_width = width;
+        out
+    }
+    fn max_scroll(&mut self, hwnd: Hwnd, hdc: Hdc) -> i32 {
+        let total = self.display_lines(hwnd, hdc).len() as i32;
+        (total - self.visible(hwnd)).max(0)
+    }
+}
+
+fn measure_text(hdc: Hdc, font: Hfont, text: &str) -> i32 {
+    unsafe {
+        let old_font = if font.is_null() {
+            std::ptr::null_mut()
+        } else {
+            SelectObject(hdc, font)
+        };
+        let mut size = Point::default();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        GetTextExtentPoint32W(hdc, units.as_ptr(), units.len() as i32, &mut size);
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+        size.x
+    }
+}
+
+fn copy_to_clipboard(hwnd: Hwnd, text: &str) {
+    unsafe {
+        // Build the payload first so a failure cannot leave the
+        // clipboard emptied; free it on every failure path (ownership
+        // passes to the clipboard only when SetClipboardData succeeds).
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mem = GlobalAlloc(0x0002, units.len() * 2); // GMEM_MOVEABLE
+        if mem.is_null() {
+            return;
+        }
+        let ptr = GlobalLock(mem) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(mem);
+            return;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+        GlobalUnlock(mem);
+        if OpenClipboard(hwnd) == 0 {
+            GlobalFree(mem);
+            return;
+        }
+        EmptyClipboard();
+        if SetClipboardData(13, mem).is_null() {
+            // CF_UNICODETEXT
+            GlobalFree(mem);
+        }
+        CloseClipboard();
+    }
+}
+
+extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            free_state::<LogState>(hwnd);
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        let st = &mut *ensure_state::<LogState>(hwnd);
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_GETDLGCODE => 0x0001 | 0x0080,
+            WM_SETFONT => {
+                st.font = w;
+                st.wrapped.clear();
+                st.wrapped_width = 0;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            MSG_SET_WRAP => {
+                st.wrap = w != 0;
+                st.wrapped.clear();
+                st.wrapped_width = 0;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_SETTEXT => {
+                let text = read_wide(l as *const u16);
+                st.lines = text
+                    .replace("\r\n", "\n")
+                    .split('\n')
+                    .map(|s| s.to_string())
+                    .collect();
+                st.scroll = 0;
+                st.wrapped.clear();
+                st.wrapped_width = 0;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                1
+            }
+            MSG_LOG_APPEND => {
+                let line = read_wide(l as *const u16);
+                let hdc = GetDC(hwnd);
+                let was_at_bottom = st.scroll >= st.max_scroll(hwnd, hdc);
+                ReleaseDC(hwnd, hdc);
+                st.lines.push(line);
+                if st.lines.len() > 2000 {
+                    let drop_n = st.lines.len() - 2000;
+                    st.lines.drain(..drop_n);
+                    st.scroll = (st.scroll - drop_n as i32).max(0);
+                }
+                if was_at_bottom {
+                    let hdc = GetDC(hwnd);
+                    st.scroll = st.max_scroll(hwnd, hdc);
+                    ReleaseDC(hwnd, hdc);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_PAINT => {
+                let (hdc, ps) = paint_begin(hwnd);
+                let rect = client_rect(hwnd);
+                let brush = CreateSolidBrush(COL_BG);
+                FillRect(hdc, &rect, brush);
+                DeleteObject(brush);
+                let field = Rect {
+                    right: rect.right - 1,
+                    bottom: rect.bottom - 1,
+                    ..rect
+                };
+                let border = if st.focused { COL_ACCENT } else { COL_BORDER };
+                draw_round(hdc, field, sc(8), COL_FIELD, border, 1);
+                let lines = st.display_lines(hwnd, hdc);
+                let visible = st.visible(hwnd);
+                let max_scroll = (lines.len() as i32 - visible).max(0);
+                st.scroll = st.scroll.clamp(0, max_scroll);
+                let lh = st.line_height();
+                for row in 0..visible {
+                    let idx = st.scroll + row;
+                    if idx < 0 || idx as usize >= lines.len() {
+                        break;
+                    }
+                    let top = rect.top + sc(6) + row * lh;
+                    let text_rect = Rect {
+                        left: rect.left + sc(10),
+                        top,
+                        right: rect.right - sc(16),
+                        bottom: top + lh,
+                    };
+                    text_in(
+                        hdc,
+                        &lines[idx as usize].clone(),
+                        text_rect,
+                        st.font as Hfont,
+                        COL_INK,
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+                if max_scroll > 0 {
+                    let track_top = rect.top + sc(6);
+                    let track_h = (rect.bottom - rect.top) - sc(12);
+                    let thumb_h = (track_h * visible / lines.len().max(1) as i32).max(sc(20));
+                    let thumb_y = track_top + (track_h - thumb_h) * st.scroll / max_scroll.max(1);
+                    let thumb = Rect {
+                        left: rect.right - sc(10),
+                        top: thumb_y,
+                        right: rect.right - sc(5),
+                        bottom: thumb_y + thumb_h,
+                    };
+                    draw_round(hdc, thumb, sc(2), COL_THUMB, COL_THUMB, 1);
+                }
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                SetFocus(hwnd);
+                let x = (l & 0xFFFF) as i16 as i32;
+                let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+                let rect = client_rect(hwnd);
+                if x >= rect.right - sc(14) {
+                    let hdc = GetDC(hwnd);
+                    let max_scroll = st.max_scroll(hwnd, hdc);
+                    let total = st.display_lines(hwnd, hdc).len().max(1) as i32;
+                    ReleaseDC(hwnd, hdc);
+                    if max_scroll > 0 {
+                        let visible = st.visible(hwnd);
+                        let track_top = rect.top + sc(6);
+                        let track_h = (rect.bottom - rect.top) - sc(12);
+                        let thumb_h = (track_h * visible / total).max(sc(20));
+                        let thumb_y =
+                            track_top + (track_h - thumb_h) * st.scroll / max_scroll.max(1);
+                        if y >= thumb_y && y < thumb_y + thumb_h {
+                            st.drag_thumb = true;
+                            st.drag_dy = y - thumb_y;
+                            SetCapture(hwnd);
+                        } else {
+                            st.scroll = (st.scroll + if y < thumb_y { -visible } else { visible })
+                                .clamp(0, max_scroll);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                }
+                0
+            }
+            WM_MOUSEMOVE => {
+                if st.drag_thumb {
+                    let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+                    let rect = client_rect(hwnd);
+                    let hdc = GetDC(hwnd);
+                    let max_scroll = st.max_scroll(hwnd, hdc);
+                    let total = st.display_lines(hwnd, hdc).len().max(1) as i32;
+                    ReleaseDC(hwnd, hdc);
+                    let visible = st.visible(hwnd);
+                    let track_top = rect.top + sc(6);
+                    let track_h = (rect.bottom - rect.top) - sc(12);
+                    let thumb_h = (track_h * visible / total).max(sc(20));
+                    let span = (track_h - thumb_h).max(1);
+                    let pos = (y - st.drag_dy - track_top).clamp(0, span);
+                    st.scroll = pos * max_scroll / span;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                st.drag_thumb = false;
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                0
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
+                let hdc = GetDC(hwnd);
+                let max_scroll = st.max_scroll(hwnd, hdc);
+                ReleaseDC(hwnd, hdc);
+                let step = if delta > 0 { -3 } else { 3 };
+                st.scroll = (st.scroll + step).clamp(0, max_scroll);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_SETFOCUS => {
+                st.focused = true;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KILLFOCUS => {
+                st.focused = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_KEYDOWN => {
+                let hdc = GetDC(hwnd);
+                let max_scroll = st.max_scroll(hwnd, hdc);
+                ReleaseDC(hwnd, hdc);
+                let visible = st.visible(hwnd);
+                match w as u32 {
+                    0x26 => st.scroll = (st.scroll - 1).max(0),
+                    0x28 => st.scroll = (st.scroll + 1).min(max_scroll),
+                    0x21 => st.scroll = (st.scroll - visible).max(0),
+                    0x22 => st.scroll = (st.scroll + visible).min(max_scroll),
+                    0x24 => st.scroll = 0,
+                    0x23 => st.scroll = max_scroll,
+                    _ => return DefWindowProcW(hwnd, msg, w, l),
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_CHAR => {
+                // Ctrl+C copies the whole log/text.
+                if w == 3 {
+                    copy_to_clipboard(hwnd, &st.lines.join("\r\n"));
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+fn register_custom_classes() -> bool {
+    use std::sync::OnceLock;
+    static RESULT: OnceLock<bool> = OnceLock::new();
+    *RESULT.get_or_init(|| unsafe {
+        let classes: [(
+            &str,
+            extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult,
+        ); 5] = [
+            ("BootraDrop", drop_proc),
+            ("BootraPopup", popup_proc),
+            ("BootraButton", button_proc),
+            ("BootraCheck", check_proc),
+            ("BootraLog", log_proc),
+        ];
+        for (name, proc_) in classes {
+            let class_name = wide(name);
+            let class = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(proc_),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: GetModuleHandleW(std::ptr::null()),
+                h_icon: std::ptr::null_mut(),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            if RegisterClassW(&class) == 0 && GetLastError() != 1410 {
+                // 1410 = ERROR_CLASS_ALREADY_EXISTS is harmless.
+                return false;
+            }
+        }
+        true
+    })
+}
+
+fn is_custom_control(hwnd: Hwnd) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    String::from_utf16_lossy(&buf[..len as usize]).starts_with("Bootra")
+}
+
+struct App {
+    hwnd: Hwnd,
+    fonts: Fonts,
+    disks: Vec<DiskInfo>,
+    busy: bool,
+    updating: bool,
+    progress_tick: u32,
+    status_text: String,
+    log_file: Option<std::path::PathBuf>,
+    refresh_gen: u64,
+    status_gen: u64,
+    /// Probe result for the current selection; None while a probe
+    /// is running or none has run for this selection. Update is
+    /// enabled only when this proves a Bootra-prepared drive.
+    probe_state: Option<BootraProbe>,
+    refreshing: bool,
+    refresh_again: bool,
+    selection_lost: bool,
+    list_stale: bool,
+    modal_depth: u32,
+    timeout_focused: bool,
+    pending: Vec<(u32, usize, isize)>,
+    pending_dpi: Option<u32>,
+}
+
+impl App {
+    fn ctl(&self, id: i32) -> Hwnd {
+        unsafe { GetDlgItem(self.hwnd, id) }
+    }
+    fn selected_disk(&self) -> Option<&DiskInfo> {
+        let combo = self.ctl(ID_DISK_COMBO);
+        if combo.is_null() {
+            return None;
+        }
+        let idx = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
+        if idx < 0 {
+            None
+        } else {
+            self.disks.get(idx as usize)
+        }
+    }
+    fn settings(&self) -> Result<Settings, String> {
+        let timeout_text = get_text(self.ctl(ID_TIMEOUT));
+        let timeout_sec: i64 = timeout_text
+            .trim()
+            .parse()
+            .map_err(|_| "Menu timeout must be a number between 0 and 120 seconds.".to_string())?;
+        if !(0..=120).contains(&timeout_sec) {
+            return Err("Menu timeout must be between 0 and 120 seconds.".into());
+        }
+        let sel = |id: i32| unsafe { SendMessageW(self.ctl(id), CB_GETCURSEL, 0, 0) };
+        Ok(Settings {
+            boot_mode: match sel(ID_BOOTMODE) {
+                1 => BootMode::Uefi,
+                2 => BootMode::Legacy,
+                _ => BootMode::Both,
+            },
+            partition_style: if sel(ID_STYLE) == 1 {
+                PartitionStyle::Gpt
+            } else {
+                PartitionStyle::Mbr
+            },
+            timeout_sec,
+            win11_bypass: unsafe { SendMessageW(self.ctl(ID_BYPASS), BM_GETCHECK, 0, 0) } == 1,
+            verify_after_write: unsafe { SendMessageW(self.ctl(ID_VERIFY), BM_GETCHECK, 0, 0) }
+                == 1,
+        })
+    }
+    fn log(&mut self, line: &str) {
+        append_log(self.ctl(ID_LOG), line);
+        if let Some(path) = &self.log_file {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+    fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+        for id in [
+            ID_REFRESH,
+            ID_DISK_COMBO,
+            ID_STYLE,
+            ID_BOOTMODE,
+            ID_TIMEOUT,
+            ID_BYPASS,
+            ID_VERIFY,
+            ID_ABOUT,
+        ] {
+            unsafe { EnableWindow(self.ctl(id), if busy { 0 } else { 1 }) };
+        }
+        self.refresh_action_state();
+        invalidate_progress(self.hwnd);
+    }
+    /// Prepare only with a fresh list and a selected disk.
+    /// Update additionally only when the read-only probe proved
+    /// the selected drive is one Bootra prepared earlier - a
+    /// plain, Ventoy, Rufus or RAW flash drive has nothing to
+    /// update, so its Update button stays visibly disabled.
+    /// While probing (probe_state None), busy, refreshing, stale
+    /// or with no selection, Update is disabled too. The custom
+    /// button paints its disabled state greyed (COL_FIELD /
+    /// COL_FAINT); EnableWindow also blocks clicks and keyboard.
+    fn refresh_action_state(&self) {
+        let has_selection = self.selected_disk().is_some();
+        let prepare = prepare_button_enabled(
+            self.busy,
+            self.refreshing,
+            self.list_stale,
+            has_selection,
+        );
+        let update = update_button_enabled(
+            self.busy,
+            self.refreshing,
+            self.list_stale,
+            has_selection,
+            self.probe_state,
+        );
+        unsafe {
+            EnableWindow(self.ctl(ID_PREPARE), if prepare { 1 } else { 0 });
+            EnableWindow(self.ctl(ID_UPDATE), if update { 1 } else { 0 });
+        }
+    }
+    /// Drop any probe result and make in-flight probe results
+    /// stale, so they can never enable Update for a selection or
+    /// drive they were not started for.
+    fn invalidate_probe(&mut self) {
+        self.status_gen += 1;
+        self.probe_state = None;
+        // Never leave the previous drive's status on screen while
+        // the new probe is still running.
+        self.status_text = "Bootra on device: checking...".into();
+        let ctl = self.ctl(ID_STATUS);
+        if !ctl.is_null() {
+            unsafe { SetWindowTextW(ctl, wide(&self.status_text).as_ptr()) };
+        }
+    }
+}
+
+fn get_text(hwnd: Hwnd) -> String {
+    unsafe {
+        let len = SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+    }
+}
+
+fn append_log(edit: Hwnd, line: &str) {
+    unsafe {
+        SendMessageW(edit, MSG_LOG_APPEND, 0, wide(line).as_ptr() as Lparam);
+    }
+}
+
+fn mk(parent: Hwnd, class: &str, text: &str, style: u32, id: i32, font: Hfont) -> Hwnd {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            10,
+            10,
+            parent,
+            id as isize as *mut c_void,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        SendMessageW(hwnd, WM_SETTEXT, 0, wide(text).as_ptr() as Lparam);
+        SendMessageW(hwnd, WM_SETFONT, font as Wparam, 1);
+        hwnd
+    }
+}
+
+fn combo(parent: Hwnd, id: i32, font: Hfont, items: &[&str], selected: usize) -> Hwnd {
+    let hwnd = mk(parent, "BootraDrop", "", WS_TABSTOP, id, font);
+    unsafe {
+        for item in items {
+            SendMessageW(hwnd, CB_ADDSTRING, 0, wide(item).as_ptr() as Lparam);
+        }
+        SendMessageW(hwnd, CB_SETCURSEL, selected, 0);
+    }
+    hwnd
+}
+
+fn place(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
+    unsafe { MoveWindow(hwnd, sc(x), sc(y), sc(w), sc(h), 1) };
+}
+
+/// Fixed compact layout on one grid: 32px margins, 12px gutters,
+/// two 242px columns for the dropdown pair, and a settings list
+/// below it (label column left, control column right-aligned).
+/// Every control audited inside the 560x650 client. Hierarchy:
+/// Prepare is the dominant primary action, Update a narrower
+/// secondary with muted subtext, Refresh quiet beside the drive
+/// selector, About a discreet ghost link aligned with the subtitle.
+fn layout(app: &App) {
+    let x = MARGIN;
+    let w = CONTENT_W;
+    place(app.ctl(ID_ABOUT), x + w - 52, 54, 52, 20);
+    place(app.ctl(ID_DISK_COMBO), x, 122, w - 96, 36);
+    place(app.ctl(ID_REFRESH), x + w - 84, 122, 84, 36);
+    place(app.ctl(ID_STATUS), x, 166, w, 18);
+    let col_w = (w - 12) / 2;
+    place(app.ctl(ID_STYLE), x, 260, col_w, 36);
+    place(app.ctl(ID_BOOTMODE), x + col_w + 12, 260, col_w, 36);
+    // Settings rows: timeout field + unit in the control column,
+    // switches right-aligned on the same right edge.
+    place(app.ctl(ID_TIMEOUT), x + 366, 312, 52, 20);
+    place(app.ctl(ID_BYPASS), x + w - 42, 356, 42, 32);
+    place(app.ctl(ID_VERIFY), x + w - 42, 408, 42, 32);
+    // Action row: shared height/baseline, primary wider than secondary.
+    place(app.ctl(ID_PREPARE), x, 482, 288, 48);
+    place(app.ctl(ID_UPDATE), x + 300, 482, w - 300, 48);
+    place(app.ctl(ID_LOG), x, 554, w, 72);
+    unsafe { InvalidateRect(app.hwnd, std::ptr::null(), 1) };
+}
+
+fn draw_text(
+    hdc: Hdc,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font: Hfont,
+    color: u32,
+    format: u32,
+) {
+    unsafe {
+        let old_font = SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        SetBkMode(hdc, TRANSPARENT);
+        let mut rect = Rect {
+            left: sc(x),
+            top: sc(y),
+            right: sc(x + w),
+            bottom: sc(y + h),
+        };
+        DrawTextW(hdc, wide(text).as_ptr(), -1, &mut rect, format);
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+    }
+}
+
+fn fill(hdc: Hdc, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        let rect = Rect {
+            left: sc(x),
+            top: sc(y),
+            right: sc(x + w),
+            bottom: sc(y + h),
+        };
+        FillRect(hdc, &rect, brush);
+        DeleteObject(brush);
+    }
+}
+
+
+/// Window icon from the exe resource (id 1, embedded by build.rs);
+/// falls back to the stock application icon if it cannot load.
+fn app_icon() -> *mut c_void {
+    unsafe {
+        let icon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1);
+        if icon.is_null() {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        }
+    }
+}
+
+/// Draw the embedded transparent logo (256x256 premultiplied
+/// BGRA, derived from bootra-logo-4k-transparent.png) scaled into
+/// a square at logical (x, y), alpha-blended over whatever is
+/// behind it - no white box on any background.
+fn draw_logo(hdc: Hdc, x: i32, y: i32, size: i32) {
+    const LOGO_BGRA: &[u8] = include_bytes!("../assets/bootra-logo.bgra");
+    const SIDE: i32 = 256;
+    if LOGO_BGRA.len() != (SIDE * SIDE * 4) as usize {
+        return;
+    }
+    // BITMAPINFOHEADER: 32bpp, negative height = top-down rows.
+    let mut info = [0u8; 40];
+    info[0..4].copy_from_slice(&40u32.to_le_bytes());
+    info[4..8].copy_from_slice(&SIDE.to_le_bytes());
+    info[8..12].copy_from_slice(&(-SIDE).to_le_bytes());
+    info[12..14].copy_from_slice(&1u16.to_le_bytes());
+    info[14..16].copy_from_slice(&32u16.to_le_bytes());
+    unsafe {
+        let mem_dc = CreateCompatibleDC(hdc);
+        if mem_dc.is_null() {
+            return;
+        }
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(
+            mem_dc,
+            info.as_ptr() as *const c_void,
+            0, // DIB_RGB_COLORS
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if dib.is_null() || bits.is_null() {
+            if !dib.is_null() {
+                DeleteObject(dib);
+            }
+            DeleteDC(mem_dc);
+            return;
+        }
+        std::ptr::copy_nonoverlapping(
+            LOGO_BGRA.as_ptr(),
+            bits as *mut u8,
+            LOGO_BGRA.len(),
+        );
+        let old = SelectObject(mem_dc, dib);
+        // BLENDFUNCTION: AC_SRC_OVER, SourceConstantAlpha=255,
+        // AC_SRC_ALPHA (per-pixel alpha, premultiplied).
+        let blend: u32 = (1 << 24) | (255 << 16);
+        AlphaBlend(
+            hdc, sc(x), sc(y), sc(size), sc(size),
+            mem_dc, 0, 0, SIDE, SIDE, blend,
+        );
+        SelectObject(mem_dc, old);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+    }
+}
+
+fn hairline(hdc: Hdc, x: i32, y: i32, w: i32) {
+    fill(hdc, x, y, w, 1, COL_LINE);
+}
+
+fn paint(app: &App) {
+    let mut ps = PaintStruct {
+        hdc: std::ptr::null_mut(),
+        f_erase: 0,
+        rc_paint: Rect::default(),
+        f_restore: 0,
+        f_inc_update: 0,
+        rgb_reserved: [0; 32],
+    };
+    let hdc = unsafe { BeginPaint(app.hwnd, &mut ps) };
+    let f = &app.fonts;
+    let x = MARGIN;
+    let w = CONTENT_W;
+
+    fill(hdc, 0, 0, WIN_W, WIN_H, COL_BG);
+    // Header: logo left, title/subtitle beside it, version/About
+    // right-aligned on the same two baselines.
+    draw_logo(hdc, x, 14, 56);
+    draw_text(hdc, "Bootra", x + 68, 20, 200, 30, f.title, COL_INK,
+              DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, &format!("v{APP_VERSION}"), x + w - 120, 28, 120, 18,
+              f.label, COL_FAINT, DT_RIGHT | DT_SINGLELINE);
+    draw_text(hdc, "Prepare a USB drive. Copy ISO files onto it.",
+              x + 68, 54, w - 132, 20, f.subtitle, COL_MUTED,
+              DT_LEFT | DT_SINGLELINE);
+    hairline(hdc, x, 86, w);
+
+    draw_text(hdc, "USB DRIVE", x, 100, w, 16, f.label, COL_FAINT,
+              DT_LEFT | DT_SINGLELINE);
+    hairline(hdc, x, 196, w);
+
+    draw_text(hdc, "SETTINGS", x, 210, w, 16, f.label, COL_FAINT,
+              DT_LEFT | DT_SINGLELINE);
+    let col_w = (w - 12) / 2;
+    draw_text(hdc, "PARTITION STYLE", x, 238, col_w, 16, f.label,
+              COL_FAINT, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "BOOT MODE", x + col_w + 12, 238, col_w, 16,
+              f.label, COL_FAINT, DT_LEFT | DT_SINGLELINE);
+
+    // Settings list: label column left, controls right-aligned.
+    // Row 1: menu timeout (field + unit in the control column).
+    draw_text(hdc, "Menu timeout", x, 306, 340, 32, f.normal, COL_INK,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "seconds", x + 436, 306, 60, 32, f.small, COL_MUTED,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    hairline(hdc, x, 346, w);
+    // Row 2: Windows 11 bypass switch with muted subtext.
+    draw_text(hdc, "Bypass Windows 11 checks", x, 354, 420, 20,
+              f.normal, COL_INK, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "TPM, Secure Boot, RAM, CPU and Storage checks", x, 374, 420,
+              16, f.small, COL_MUTED, DT_LEFT | DT_SINGLELINE);
+    hairline(hdc, x, 398, w);
+    // Row 3: verify switch.
+    draw_text(hdc, "Verify drive after writing", x, 406, 420, 32,
+              f.normal, COL_INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    draw_text(hdc,
+              "Secure Boot must be off in BIOS. Windows 7-11 and Server, 32/64-bit.",
+              x, 450, w, 18, f.small, COL_MUTED, DT_LEFT | DT_SINGLELINE);
+
+    // Timeout field frame (borderless edit sits inside it).
+    {
+        let frame = Rect {
+            left: sc(x + 356),
+            top: sc(306),
+            right: sc(x + 428) - 1,
+            bottom: sc(338) - 1,
+        };
+        let border = if app.timeout_focused {
+            COL_ACCENT
+        } else {
+            COL_BORDER
+        };
+        draw_round(
+            hdc,
+            frame,
+            sc(8),
+            COL_FIELD,
+            border,
+            if app.timeout_focused { 2 } else { 1 },
+        );
+    }
+
+    // Thin progress track; animated segment while busy.
+    fill(hdc, x, 542, w, 3, COL_LINE);
+    if app.busy {
+        let seg = 120;
+        let travel = w + seg;
+        let pos = ((app.progress_tick * 8) as i32) % travel - seg;
+        let sx = (x + pos).max(x);
+        let ex = (x + pos + seg).min(x + w);
+        if ex > sx {
+            fill(hdc, sx, 542, ex - sx, 3, COL_ACCENT);
+        }
+    }
+    unsafe { EndPaint(app.hwnd, &ps) };
+}
+
+fn log_fn_for(hwnd: Hwnd) -> LogFn {
+    let target = hwnd as usize;
+    Arc::new(move |line: &str| {
+        post_boxed(target, MSG_LOG, line.to_string(), false);
+    })
+}
+
+fn refresh_disks(app: &mut App) {
+    if app.refreshing {
+        // Never run two listings at once; remember to run one more
+        // when the current finishes (e.g. a device change arrived
+        // mid-refresh and must not be dropped).
+        app.refresh_again = true;
+        return;
+    }
+    app.refresh_gen += 1;
+    let generation = app.refresh_gen;
+    app.refreshing = true;
+    // The list is about to change; any earlier probe result no
+    // longer describes the selection. Re-probed when the fresh
+    // list lands (MSG_DISKS), disabled until then.
+    app.invalidate_probe();
+    app.refresh_action_state();
+    let target = app.hwnd as usize;
+    let log = log_fn_for(app.hwnd);
+    std::thread::spawn(move || {
+        // catch_unwind guards unwind builds; the release profile is
+        // panic=abort, so the gui-side worker body is also kept
+        // panic-free by construction (no unwrap/indexing here).
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine::list_usb_disks(&log)
+        }))
+        .unwrap_or_else(|_| Err("Listing USB drives failed unexpectedly.".to_string()));
+        post_boxed(target, MSG_DISKS, (generation, result), true);
+    });
+}
+
+/// Read-only probe of the selected drive (strict Bootra layout +
+/// marker; never writes, never changes drive letters). Update
+/// stays disabled until the result lands and proves this exact
+/// drive is a Bootra drive. Called on startup (via the first
+/// refresh), refresh, selection change and device change (via
+/// refresh), and after every operation (via refresh).
+fn request_status(app: &mut App) {
+    app.invalidate_probe();
+    let Some(disk) = app.selected_disk().cloned() else {
+        app.refresh_action_state();
+        return;
+    };
+    let generation = app.status_gen;
+    let snapshot = disk_snapshot(&disk);
+    app.refresh_action_state();
+    let target = app.hwnd as usize;
+    std::thread::spawn(move || {
+        let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine::probe_bootra(&snapshot)
+        }))
+        .unwrap_or(BootraProbe::Unavailable);
+        post_boxed(target, MSG_STATUS, (generation, snapshot, probe), false);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Modal dialogs (format confirmation, update confirmation, About)
+// ---------------------------------------------------------------------------
+
+struct ModalState {
+    result: bool,
+    done: bool,
+}
+
+extern "system" fn modal_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
+    unsafe {
+        let state_ptr = GetWindowLongPtrW(hwnd, -21) as *mut ModalState;
+        match msg {
+            WM_COMMAND => {
+                let id = (w & 0xFFFF) as i32;
+                let code = ((w >> 16) & 0xFFFF) as u32;
+                if (code == BN_CLICKED && (id == ID_MODAL_OK || id == ID_MODAL_CANCEL)) || id == 2 {
+                    let id = if id == 2 { ID_MODAL_CANCEL } else { id };
+                    if !state_ptr.is_null() {
+                        (*state_ptr).result = id == ID_MODAL_OK;
+                        (*state_ptr).done = true;
+                    }
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                SetTextColor(w as Hdc, COL_INK);
+                SetBkColor(w as Hdc, COL_BG);
+                cached_brush(COL_BG) as Lresult
+            }
+            WM_CLOSE => {
+                if !state_ptr.is_null() {
+                    (*state_ptr).done = true;
+                }
+                DestroyWindow(hwnd);
+                PostThreadMessageW(GetCurrentThreadId(), 0, 0, 0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+/// Device pixels back to logical (96-DPI) units at the current scale.
+fn unscale(v: i32) -> i32 {
+    let p = SCALE_PERMILLE.load(std::sync::atomic::Ordering::Relaxed).max(1);
+    (v * 1000 + p / 2) / p
+}
+
+/// Measure dialog body text with the real font: the natural
+/// (unwrapped, longest-paragraph) width and the wrapped height at
+/// `wrap_w` logical px. Both returned in logical px so dialog sizing
+/// stays DPI-correct through the usual sc() placement.
+fn dialog_text_metrics(parent: Hwnd, font: Hfont, body: &str, wrap_w: i32) -> (i32, i32) {
+    unsafe {
+        let hdc = GetDC(parent);
+        if hdc.is_null() {
+            return (wrap_w, 20);
+        }
+        let old_font = SelectObject(hdc, font);
+        let units = wide(body);
+        let base = DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS | DT_CALCRECT;
+        let mut natural = Rect {
+            left: 0,
+            top: 0,
+            right: sc(10_000),
+            bottom: sc(10_000),
+        };
+        DrawTextW(hdc, units.as_ptr(), -1, &mut natural, base);
+        let mut wrapped = Rect {
+            left: 0,
+            top: 0,
+            right: sc(wrap_w.max(40)),
+            bottom: sc(10_000),
+        };
+        DrawTextW(hdc, units.as_ptr(), -1, &mut wrapped, base | DT_WORDBREAK);
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+        ReleaseDC(parent, hdc);
+        (
+            unscale(natural.right - natural.left),
+            unscale(wrapped.bottom - wrapped.top),
+        )
+    }
+}
+
+/// Wrapped line count exactly as the BootraLog view wraps (same word
+/// split and hard-split of over-long words), so a scrollable dialog
+/// can be sized to its content. Stops early once far past any cap.
+fn log_wrap_lines(parent: Hwnd, font: Hfont, body: &str, inner_w: i32) -> i32 {
+    unsafe {
+        let hdc = GetDC(parent);
+        if hdc.is_null() {
+            return body.lines().count().max(1) as i32;
+        }
+        let width = sc(inner_w.max(40));
+        let mut count: i32 = 0;
+        for para in body.replace("\r\n", "\n").split('\n') {
+            if para.is_empty() {
+                count += 1;
+                continue;
+            }
+            let mut current = String::new();
+            for word in para.split(' ') {
+                let candidate = if current.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{current} {word}")
+                };
+                if measure_text(hdc, font, &candidate) <= width || current.is_empty() {
+                    current = candidate;
+                } else {
+                    count += 1;
+                    current = word.to_string();
+                }
+                while measure_text(hdc, font, &current) > width && current.chars().count() > 1 {
+                    let mut cut = current.len();
+                    while cut > 1 && measure_text(hdc, font, &current[..cut]) > width {
+                        cut -= 1;
+                        while cut > 1 && !current.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                    }
+                    count += 1;
+                    current = current[cut..].to_string();
+                    if count > 400 {
+                        ReleaseDC(parent, hdc);
+                        return count;
+                    }
+                }
+            }
+            count += 1;
+            if count > 400 {
+                break;
+            }
+        }
+        ReleaseDC(parent, hdc);
+        count.max(1)
+    }
+}
+
+/// Center on the parent window (work-area center when there is no
+/// parent), clamped inside the work area. Device pixels in/out.
+fn centered_on_parent(parent: Hwnd, w: i32, h: i32) -> (i32, i32) {
+    let work = work_area();
+    let (mut x, mut y) = centered_in_work(w, h);
+    if !parent.is_null() && unsafe { IsWindow(parent) } != 0 {
+        let mut rect = Rect::default();
+        if unsafe { GetWindowRect(parent, &mut rect) } != 0 {
+            x = rect.left + (rect.right - rect.left - w) / 2;
+            y = rect.top + (rect.bottom - rect.top - h) / 2;
+        }
+    }
+    x = x.clamp(work.left, (work.right - w).max(work.left));
+    y = y.clamp(work.top, (work.bottom - h).max(work.top));
+    (x, y)
+}
+
+fn show_modal(
+    parent: Hwnd,
+    title: &str,
+    body: &str,
+    ok_text: &str,
+    cancel_text: Option<&str>,
+    fonts: &Fonts,
+) -> bool {
+    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 1)
+}
+
+fn show_modal_danger(
+    parent: Hwnd,
+    title: &str,
+    body: &str,
+    ok_text: &str,
+    cancel_text: Option<&str>,
+    fonts: &Fonts,
+) -> bool {
+    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 2)
+}
+
+fn show_modal_inner(
+    parent: Hwnd,
+    title: &str,
+    body: &str,
+    ok_text: &str,
+    cancel_text: Option<&str>,
+    fonts: &Fonts,
+    scrollable: bool,
+    ok_kind: i32,
+) -> bool {
+    if !register_custom_classes() {
+        return false;
+    }
+    unsafe {
+        let class_name = wide("BootraModal");
+        let class = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: Some(modal_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: GetModuleHandleW(std::ptr::null()),
+            h_icon: app_icon(),
+            h_cursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbr_background: cached_brush(COL_BG),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+        };
+        // Registering an existing class fails harmlessly; the cached
+        // brush means nothing leaks either way.
+        RegisterClassW(&class);
+        // Auto-size compactly to the content (logical px): measure the
+        // wrapped body text with the real font, cap the width at the
+        // old 480 and the height at a sensible maximum, and switch
+        // over-long bodies to the scrollable view instead of clipping
+        // or leaving a huge empty window around a short message.
+        const PAD_X: i32 = 24;
+        const PAD_TOP: i32 = 20;
+        const GAP: i32 = 18;
+        const BTN_H: i32 = 40;
+        const PAD_BOTTOM: i32 = 20;
+        let work = work_area();
+        let max_w = 480.min(unscale(work.right - work.left) - 32).max(280);
+        let min_w = if cancel_text.is_some() { 380 } else { 320 }.min(max_w);
+        let (natural_w, _) = dialog_text_metrics(parent, fonts.normal, body, max_w - 2 * PAD_X);
+        let w = (natural_w + 2 * PAD_X).clamp(min_w, max_w);
+        let text_w = w - 2 * PAD_X;
+        let max_client_h = (unscale(work.bottom - work.top) - 72).clamp(240, 480);
+        let max_text_h = (max_client_h - PAD_TOP - GAP - BTN_H - PAD_BOTTOM).max(60);
+        let mut scrollable = scrollable;
+        let text_h = if scrollable {
+            // BootraLog wraps inside text_w - 36 at 20px lines + padding.
+            let lines = log_wrap_lines(parent, fonts.normal, body, text_w - 36);
+            (lines * 20 + 12).clamp(32, max_text_h)
+        } else {
+            let (_, wrapped_h) = dialog_text_metrics(parent, fonts.normal, body, text_w);
+            let needed = (wrapped_h + 2).max(20);
+            if needed > max_text_h {
+                scrollable = true;
+                max_text_h
+            } else {
+                needed
+            }
+        };
+        let h = PAD_TOP + text_h + GAP + BTN_H + PAD_BOTTOM;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: sc(w),
+            bottom: sc(h),
+        };
+        AdjustWindowRectExForDpi(&mut rect, style, 0, 0, current_dpi());
+        let (outer_w, outer_h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (pos_x, pos_y) = centered_on_parent(parent, outer_w, outer_h);
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            wide(title).as_ptr(),
+            style,
+            pos_x,
+            pos_y,
+            outer_w,
+            outer_h,
+            parent,
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut state = Box::new(ModalState {
+            result: false,
+            done: false,
+        });
+        SetWindowLongPtrW(hwnd, -21, &mut *state as *mut ModalState as isize);
+
+        let text = if scrollable {
+            let view = mk(hwnd, "BootraLog", "", WS_TABSTOP, -1, fonts.normal);
+            SendMessageW(view, MSG_SET_WRAP, 1, 0);
+            SendMessageW(view, WM_SETTEXT, 0, wide(body).as_ptr() as Lparam);
+            view
+        } else {
+            mk(hwnd, "STATIC", body, SS_LEFT | SS_NOPREFIX, -1, fonts.normal)
+        };
+        place(text, PAD_X, PAD_TOP, text_w, text_h);
+        // Create Cancel before the action so keyboard order matches the
+        // visual left-to-right order of the right-aligned button group.
+        let cancel = cancel_text.map(|t| {
+            mk(
+                hwnd,
+                "BootraButton",
+                t,
+                WS_TABSTOP,
+                ID_MODAL_CANCEL,
+                fonts.normal,
+            )
+        });
+        let ok = mk(
+            hwnd,
+            "BootraButton",
+            ok_text,
+            WS_TABSTOP,
+            ID_MODAL_OK,
+            fonts.button_small,
+        );
+        SendMessageW(ok, MSG_SET_KIND, ok_kind as Wparam, 0);
+        if text.is_null() || ok.is_null() || cancel.map(|c| c.is_null()).unwrap_or(false) {
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+            return false;
+        }
+        // Conventional dialog footer: one right-aligned group, shared
+        // 40px height, 12px gap, 24px margins. Cancel is the quieter,
+        // narrower button; the action is wider but no longer sprawling.
+        let btn_y = h - PAD_BOTTOM - BTN_H;
+        if let Some(cancel) = cancel {
+            place(cancel, w - PAD_X - 168 - 12 - 112, btn_y, 112, BTN_H);
+            place(ok, w - PAD_X - 168, btn_y, 168, BTN_H);
+        } else {
+            place(ok, w - PAD_X - 112, btn_y, 112, BTN_H);
+        }
+        // Modal guard lives here so EVERY modal (confirmations,
+        // About, message boxes) queues worker/device/DPI messages
+        // in wnd_proc instead of handling them re-entrantly. The
+        // depth counter keeps nested modals from re-enabling the
+        // parent early. Focus is saved and restored around the modal.
+        let prev_focus = GetFocus();
+        let app_ptr = if parent.is_null() {
+            std::ptr::null_mut()
+        } else {
+            GetWindowLongPtrW(parent, -21) as *mut App
+        };
+        if !app_ptr.is_null() {
+            let depth = std::ptr::addr_of_mut!((*app_ptr).modal_depth);
+            *depth = (*depth).saturating_add(1);
+        }
+        if !parent.is_null() {
+            EnableWindow(parent, 0);
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        // Safe default: Cancel gets focus, so Enter/Space cannot format.
+        SetFocus(cancel.unwrap_or(ok));
+        let mut msg = Msg::default();
+        let mut quit = false;
+        loop {
+            if state.done {
+                break;
+            }
+            let got = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if got == 0 {
+                quit = true;
+                break;
+            }
+            if got < 0 {
+                break;
+            }
+            if msg.message == WM_KEYDOWN && msg.w_param == 0x0D && is_custom_control(GetFocus()) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        // Never leave an orphan modal pointing at freed state.
+        if IsWindow(hwnd) != 0 {
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+        }
+        let mut depth_after = 0;
+        if !app_ptr.is_null() {
+            let depth = std::ptr::addr_of_mut!((*app_ptr).modal_depth);
+            *depth = (*depth).saturating_sub(1);
+            depth_after = *depth;
+        }
+        if !parent.is_null() && depth_after == 0 {
+            EnableWindow(parent, 1);
+        }
+        if !prev_focus.is_null()
+            && IsWindow(prev_focus) != 0
+            && IsWindowEnabled(prev_focus) != 0
+        {
+            SetFocus(prev_focus);
+        } else if !parent.is_null() && depth_after == 0 {
+            SetFocus(parent);
+        }
+        if quit {
+            PostQuitMessage(0);
+        }
+        state.result
+    }
+}
+
+fn message_box(app: &mut App, text: &str, caption: &str) {
+    let parent = app.hwnd;
+    show_modal_inner(parent, caption, text, "OK", None, &app.fonts, false, 1);
+    // Messages queued while this modal was open must not sit stuck
+    // until some later modal happens to drain them.
+    drain_pending(app);
+}
+
+/// After a modal closes, re-post messages that arrived while it was
+/// open (result/disks/status/log) so they are handled in order by the
+/// main loop instead of re-entering handlers under the modal.
+fn drain_pending(app: &mut App) -> bool {
+    if app.modal_depth > 0 {
+        return false; // an outer modal is still open; keep queueing
+    }
+    let pending = std::mem::take(&mut app.pending);
+    let device_changed = pending.iter().any(|(msg, _, _)| *msg == WM_DEVICECHANGE);
+    for (msg, w, l) in pending {
+        let mut posted = false;
+        for _ in 0..50 {
+            if unsafe { PostMessageW(app.hwnd, msg, w, l) } != 0 {
+                posted = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !posted {
+            // Queue is full/gone: leaking one payload is safer than
+            // dropping it with the wrong type.
+            let _ = l;
+        }
+    }
+    if let Some(dpi) = app.pending_dpi.take() {
+        apply_dpi(app, dpi, None);
+    }
+    device_changed
+}
+
+fn settings_summary(settings: &Settings) -> String {
+    format!(
+        "Boot mode: {} - timeout {}s - Windows 11 bypass {} - verify {}",
+        match settings.boot_mode {
+            BootMode::Both => "UEFI + Legacy",
+            BootMode::Uefi => "UEFI only",
+            BootMode::Legacy => "Legacy only",
+        },
+        settings.timeout_sec,
+        if settings.win11_bypass { "on" } else { "off" },
+        if settings.verify_after_write {
+            "on"
+        } else {
+            "off"
+        }
+    )
+}
+
+fn start_operation(app: &mut App, update: bool) {
+    if app.busy {
+        return;
+    }
+    if update
+        && !update_button_enabled(
+            app.busy,
+            app.refreshing,
+            app.list_stale,
+            app.selected_disk().is_some(),
+            app.probe_state,
+        )
+    {
+        // The button is disabled in this state; this is only a
+        // second line behind it (the engine re-checks the drive
+        // itself before writing anything, too).
+        app.log("Update is only available for a drive Bootra prepared earlier.");
+        return;
+    }
+    let Some(disk) = app.selected_disk().cloned() else {
+        message_box(app, "Select a USB drive first.", "Bootra");
+        return;
+    };
+    let settings = match app.settings() {
+        Ok(settings) => settings,
+        Err(e) => {
+            message_box(app, &e, "Bootra");
+            return;
+        }
+    };
+    let snapshot = disk_snapshot(&disk);
+    let size_gb = disk.size as f64 / 1_000_000_000.0;
+
+    if update {
+        let body = format!(
+            "Update boot files on this drive?\n\n{}\n{:.1} GB - serial {}\n{}\n\nISOs kept. Nothing formatted. MBR/GPT unchanged.",
+            disk.friendly_name,
+            size_gb,
+            sanitize_display_id(&disk.serial_number),
+            settings_summary(&settings)
+        );
+        let confirmed = show_modal(
+            app.hwnd,
+            "Update?",
+            &body,
+            "Update",
+            Some("Cancel"),
+            &app.fonts,
+        );
+        let device_changed = drain_pending(app);
+        if !confirmed {
+            app.log("Update cancelled.");
+            return;
+        }
+        if device_changed {
+            app.log("Drive changed while confirming. Check the selection and try again.");
+            return;
+        }
+    } else {
+        let body = format!(
+            "Are you sure you want to format this drive?\n\n{}\n{:.1} GB - serial {}\nPartition style: {} - {}\n\nEverything on this drive will be erased. This cannot be undone.",
+            disk.friendly_name,
+            size_gb,
+            sanitize_display_id(&disk.serial_number),
+            settings.partition_style.as_str(),
+            settings_summary(&settings)
+        );
+        let confirmed = show_modal_danger(
+            app.hwnd,
+            "Format USB drive?",
+            &body,
+            "Format drive",
+            Some("Cancel"),
+            &app.fonts,
+        );
+        let device_changed = drain_pending(app);
+        if !confirmed {
+            app.log("Prepare cancelled.");
+            return;
+        }
+        if device_changed {
+            app.log("Drive changed while confirming. Check the selection and try again.");
+            return;
+        }
+    }
+
+    app.updating = update;
+    // No probe result may land mid-operation or enable Update
+    // afterwards; the post-operation refresh re-probes.
+    app.invalidate_probe();
+    app.set_busy(true);
+    app.log(if update {
+        "Updating boot files..."
+    } else {
+        "Preparing USB drive..."
+    });
+    let target = app.hwnd as usize;
+    let log = log_fn_for(app.hwnd);
+    std::thread::spawn(move || {
+        // See refresh_disks: catch_unwind for unwind builds, and a
+        // panic-free gui-side body for the panic=abort release build,
+        // so a worker failure posts an Err instead of wedging the UI
+        // in the busy state (wherever unwinding is available).
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if update {
+                engine::update_boot_files(&snapshot, &settings, &log)
+            } else {
+                engine::prepare(&snapshot, &settings, &log)
+            }
+        }))
+        .unwrap_or_else(|_| Err("The operation failed unexpectedly.".to_string()));
+        post_boxed(target, MSG_RESULT, result, true);
+    });
+}
+
+fn on_command(app: &mut App, id: i32, code: u32) {
+    match (id, code) {
+        (ID_REFRESH, BN_CLICKED) => {
+            app.log("Refreshing USB drive list...");
+            refresh_disks(app);
+        }
+        (ID_DISK_COMBO, CBN_SELCHANGE) => {
+            app.selection_lost = false;
+            app.refresh_action_state();
+            request_status(app);
+        }
+        (ID_PREPARE, BN_CLICKED) => start_operation(app, false),
+        (ID_UPDATE, BN_CLICKED) => start_operation(app, true),
+        (ID_ABOUT, BN_CLICKED) => {
+            if app.busy {
+                return;
+            }
+            show_modal_inner(
+                app.hwnd,
+                "About Bootra",
+                &licenses_text(),
+                "Close",
+                None,
+                &app.fonts,
+                true,
+                0,
+            );
+            drain_pending(app);
+        }
+        (ID_TIMEOUT, EN_SETFOCUS) => {
+            app.timeout_focused = true;
+            unsafe { InvalidateRect(app.hwnd, std::ptr::null(), 0) };
+        }
+        (ID_TIMEOUT, EN_KILLFOCUS) => {
+            app.timeout_focused = false;
+            unsafe { InvalidateRect(app.hwnd, std::ptr::null(), 0) };
+        }
+        _ => {}
+    }
+}
+
+fn apply_fonts(app: &App) {
+    for id in [
+        ID_DISK_COMBO,
+        ID_REFRESH,
+        ID_STATUS,
+        ID_STYLE,
+        ID_BOOTMODE,
+        ID_TIMEOUT,
+        ID_BYPASS,
+        ID_VERIFY,
+        ID_PREPARE,
+        ID_UPDATE,
+        ID_LOG,
+        ID_ABOUT,
+    ] {
+        let font = match id {
+            ID_STATUS | ID_ABOUT | ID_BYPASS | ID_VERIFY | ID_REFRESH => {
+                app.fonts.small
+            }
+            ID_PREPARE => app.fonts.button,
+            ID_UPDATE => app.fonts.button_small,
+            ID_LOG => app.fonts.mono,
+            _ => app.fonts.normal,
+        };
+        unsafe { SendMessageW(app.ctl(id), WM_SETFONT, font as Wparam, 1) };
+    }
+}
+
+fn apply_dpi(app: &mut App, dpi: u32, suggested: Option<Rect>) {
+    for id in [ID_DISK_COMBO, ID_STYLE, ID_BOOTMODE] {
+        let ctl = app.ctl(id);
+        let st = state_of::<DropState>(ctl);
+        if !st.is_null() {
+            drop_close_popup(ctl, unsafe { &mut *st }, false);
+        }
+    }
+    set_scale_dpi(dpi);
+    fit_scale_to_work_area();
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: sc(WIN_W),
+        bottom: sc(WIN_H),
+    };
+    unsafe { AdjustWindowRectExForDpi(&mut rect, style, 0, 0, current_dpi()) };
+    let (outer_w, outer_h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let (x, y) = match suggested {
+        // Trust the system-suggested position (it may be on another
+        // monitor); only the scale/size are fitted above.
+        Some(r) => (r.left, r.top),
+        None => {
+            let mut cur = Rect::default();
+            unsafe { GetWindowRect(app.hwnd, &mut cur) };
+            // Keep the resized window inside the work area.
+            let work = work_area();
+            (
+                cur.left.clamp(work.left, (work.right - outer_w).max(work.left)),
+                cur.top.clamp(work.top, (work.bottom - outer_h).max(work.top)),
+            )
+        }
+    };
+    unsafe {
+        SetWindowPos(
+            app.hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            outer_w,
+            outer_h,
+            0x0014, // NOZORDER | NOACTIVATE
+        )
+    };
+    let old = std::mem::replace(&mut app.fonts, Fonts::create());
+    apply_fonts(app);
+    old.delete();
+    layout(app);
+}
+
+extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
+    unsafe {
+        let app_ptr = GetWindowLongPtrW(hwnd, -21) as *mut App;
+        if app_ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        // While a modal dialog is open, queue worker messages instead
+        // of handling them re-entrantly under the modal.
+        if std::ptr::addr_of!((*app_ptr).modal_depth).read() > 0 {
+            match msg {
+                MSG_LOG | MSG_DISKS | MSG_STATUS | MSG_RESULT | WM_DEVICECHANGE => {
+                    (*std::ptr::addr_of_mut!((*app_ptr).pending)).push((msg, w, l));
+                    return 0;
+                }
+                WM_DPICHANGED => {
+                    *std::ptr::addr_of_mut!((*app_ptr).pending_dpi) = Some((w & 0xFFFF) as u32);
+                    return 0;
+                }
+                WM_COMMAND | WM_CLOSE | WM_TIMER => return 0,
+                _ => {}
+            }
+        }
+        let app = &mut *app_ptr;
+        match msg {
+            WM_PAINT => {
+                paint(app);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_DPICHANGED => {
+                let suggested = *(l as *const Rect);
+                apply_dpi(app, (w & 0xFFFF) as u32, Some(suggested));
+                0
+            }
+            WM_DEVICECHANGE => {
+                if !app.busy {
+                    app.list_stale = true;
+                    app.refresh_action_state();
+                    // If a refresh is already running this sets the
+                    // refresh-again flag instead of being dropped.
+                    refresh_disks(app);
+                }
+                0
+            }
+            WM_TIMER => {
+                if app.busy {
+                    app.progress_tick = app.progress_tick.wrapping_add(1);
+                    invalidate_progress(hwnd);
+                }
+                0
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let color = if GetDlgCtrlID(l as Hwnd) == ID_STATUS {
+                    COL_MUTED
+                } else {
+                    COL_INK
+                };
+                SetTextColor(w as Hdc, color);
+                SetBkColor(w as Hdc, COL_BG);
+                cached_brush(COL_BG) as Lresult
+            }
+            WM_CTLCOLOREDIT => {
+                SetTextColor(w as Hdc, COL_INK);
+                SetBkColor(w as Hdc, COL_FIELD);
+                cached_brush(COL_FIELD) as Lresult
+            }
+            WM_COMMAND => {
+                let id = (w & 0xFFFF) as i32;
+                let code = ((w >> 16) & 0xFFFF) as u32;
+                on_command(app, id, code);
+                0
+            }
+            MSG_LOG => {
+                let line = *Box::from_raw(l as *mut String);
+                app.log(&line);
+                0
+            }
+            MSG_DISKS => {
+                let (generation, result) =
+                    *Box::from_raw(l as *mut (u64, Result<Vec<DiskInfo>, String>));
+                if generation != app.refresh_gen {
+                    return 0; // stale refresh, a newer one is in flight
+                }
+                app.refreshing = false;
+                match result {
+                    Ok(disks) => {
+                        app.list_stale = false;
+                        // Preserve the user's selection by disk identity,
+                        // never silently jump to a different drive.
+                        let previous = app.selected_disk().cloned();
+                        app.disks = disks;
+                        let combo = app.ctl(ID_DISK_COMBO);
+                        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+                        for disk in &app.disks {
+                            let text = format!(
+                                "{} - {:.1} GB - {}",
+                                disk.friendly_name,
+                                disk.size as f64 / 1_000_000_000.0,
+                                sanitize_display_id(&disk.serial_number)
+                            );
+                            SendMessageW(combo, CB_ADDSTRING, 0, wide(&text).as_ptr() as Lparam);
+                        }
+                        if app.disks.is_empty() {
+                            if previous.is_some() {
+                                app.selection_lost = true;
+                            }
+                            // Invalidate any in-flight probe result.
+                            app.invalidate_probe();
+                            app.log("No USB drive found. Plug one in and click Refresh.");
+                            app.status_text = "Bootra on device: -".into();
+                            SetWindowTextW(app.ctl(ID_STATUS), wide(&app.status_text).as_ptr());
+                        } else {
+                            let found = previous.as_ref().and_then(|prev| {
+                                app.disks.iter().position(|d| {
+                                    // Preserve only with a real identity:
+                                    // empty serial+uid would match any
+                                    // same-size stick on the same number.
+                                    (!prev.serial_number.is_empty()
+                                        || !prev.unique_id.is_empty())
+                                        && d.number == prev.number
+                                        && d.size == prev.size
+                                        && d.serial_number == prev.serial_number
+                                        && d.unique_id == prev.unique_id
+                                })
+                            });
+                            app.log(&format!("Found {} USB drive(s).", app.disks.len()));
+                            match found {
+                                Some(index) => {
+                                    app.selection_lost = false;
+                                    SendMessageW(combo, CB_SETCURSEL, index, 0);
+                                    request_status(app);
+                                }
+                                None if previous.is_some() || app.selection_lost => {
+                                    // The selected drive vanished: never
+                                    // silently jump to a different drive.
+                                    // Leave no selection until the user
+                                    // picks one explicitly.
+                                    app.selection_lost = true;
+                                    app.invalidate_probe();
+                                    SendMessageW(combo, CB_SETCURSEL, -1isize as Wparam, 0);
+                                    app.status_text = "Bootra on device: -".into();
+                                    SetWindowTextW(
+                                        app.ctl(ID_STATUS),
+                                        wide(&app.status_text).as_ptr(),
+                                    );
+                                    app.log(
+                                        "The previously selected drive is no longer present; select a drive.",
+                                    );
+                                }
+                                None => {
+                                    SendMessageW(combo, CB_SETCURSEL, 0, 0);
+                                    request_status(app);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        app.invalidate_probe();
+                        app.list_stale = true;
+                        app.status_text = "Bootra on device: could not list drives".into();
+                        SetWindowTextW(app.ctl(ID_STATUS), wide(&app.status_text).as_ptr());
+                        app.log(&format!("Error listing USB drives: {e}"));
+                    }
+                }
+                app.refresh_action_state();
+                if app.refresh_again {
+                    app.refresh_again = false;
+                    refresh_disks(app);
+                }
+                0
+            }
+            MSG_STATUS => {
+                let (generation, snapshot, probe) =
+                    *Box::from_raw(l as *mut (u64, DiskSnapshot, BootraProbe));
+                // Stale results (selection changed, drive unplugged,
+                // refresh/device change since the probe started)
+                // are dropped: they must never enable Update for
+                // the wrong disk.
+                let selected = app.selected_disk().map(disk_snapshot);
+                if probe_result_applies(
+                    generation,
+                    app.status_gen,
+                    &snapshot,
+                    selected.as_ref(),
+                ) {
+                    app.probe_state = Some(probe);
+                    app.status_text = status_text_for_probe(probe).into();
+                    SetWindowTextW(app.ctl(ID_STATUS), wide(&app.status_text).as_ptr());
+                    app.refresh_action_state();
+                }
+                0
+            }
+            MSG_RESULT => {
+                let result = *Box::from_raw(l as *mut Result<(), String>);
+                // The drive just changed (or may have); Update
+                // stays disabled until the refresh below re-probes.
+                app.invalidate_probe();
+                app.set_busy(false);
+                match result {
+                    Ok(()) => {
+                        app.log("Finished.");
+                        let text = if app.updating {
+                            "Boot files updated. Your ISO files were kept; nothing was formatted."
+                        } else {
+                            "Drive prepared.\n\nCopy your Windows or WinPE recovery ISO files onto the BOOTRA drive (root folder), then boot from the USB drive.\n\nSecure Boot must be off in the PC BIOS."
+                        };
+                        message_box(app, text, "Bootra");
+                    }
+                    Err(e) => {
+                        app.log(&format!("ERROR: {e}"));
+                        message_box(app, &e, "Bootra - operation failed");
+                    }
+                }
+                refresh_disks(app);
+                0
+            }
+            WM_CLOSE => {
+                if app.busy {
+                    message_box(
+                        app,
+                        "An operation is still running. Wait for it to finish.",
+                        "Bootra",
+                    );
+                    0
+                } else {
+                    DestroyWindow(hwnd);
+                    0
+                }
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+fn create_controls(app: &App) -> bool {
+    let parent = app.hwnd;
+    let f = &app.fonts;
+    // Created first so tab order follows the visual layout (About is
+    // top-right); initial focus is set to the disk combo in run().
+    mk(
+        parent,
+        "BootraButton",
+        "About",
+        WS_TABSTOP,
+        ID_ABOUT,
+        f.small,
+    );
+    combo(parent, ID_DISK_COMBO, f.normal, &[], 0);
+    mk(
+        parent,
+        "BootraButton",
+        "Refresh",
+        WS_TABSTOP,
+        ID_REFRESH,
+        f.small,
+    );
+    mk(
+        parent,
+        "STATIC",
+        "Bootra on device: -",
+        SS_LEFT,
+        ID_STATUS,
+        f.small,
+    );
+    combo(parent, ID_STYLE, f.normal, &["MBR", "GPT"], 0);
+    combo(
+        parent,
+        ID_BOOTMODE,
+        f.normal,
+        &["UEFI + Legacy (both)", "UEFI only", "Legacy only"],
+        0,
+    );
+    mk(
+        parent,
+        "EDIT",
+        "10",
+        WS_TABSTOP | ES_NUMBER,
+        ID_TIMEOUT,
+        f.normal,
+    );
+    mk(
+        parent,
+        "BootraCheck",
+        "Bypass Windows 11 checks (TPM/Secure Boot/RAM/CPU/Storage)",
+        WS_TABSTOP,
+        ID_BYPASS,
+        f.small,
+    );
+    mk(
+        parent,
+        "BootraCheck",
+        "Verify drive after writing",
+        WS_TABSTOP,
+        ID_VERIFY,
+        f.small,
+    );
+    unsafe {
+        SendMessageW(app.ctl(ID_VERIFY), BM_SETCHECK, 1, 0);
+        // Settings-row mode: labels are painted in the label column,
+        // the controls are only the switches in the control column.
+        SendMessageW(app.ctl(ID_BYPASS), MSG_SET_KIND, 1, 0);
+        SendMessageW(app.ctl(ID_VERIFY), MSG_SET_KIND, 1, 0);
+    }
+    mk(
+        parent,
+        "BootraButton",
+        "Start",
+        WS_TABSTOP,
+        ID_PREPARE,
+        f.button,
+    );
+    mk(
+        parent,
+        "BootraButton",
+        "Update\nKeep ISOs - no format",
+        WS_TABSTOP,
+        ID_UPDATE,
+        f.button_small,
+    );
+    mk(parent, "BootraLog", "", WS_TABSTOP, ID_LOG, f.mono);
+    unsafe {
+        SendMessageW(app.ctl(ID_TIMEOUT), EM_SETLIMITTEXT, 3, 0);
+    }
+    [
+        ID_DISK_COMBO,
+        ID_REFRESH,
+        ID_STATUS,
+        ID_STYLE,
+        ID_BOOTMODE,
+        ID_TIMEOUT,
+        ID_BYPASS,
+        ID_VERIFY,
+        ID_PREPARE,
+        ID_UPDATE,
+        ID_LOG,
+        ID_ABOUT,
+    ]
+    .iter()
+    .all(|id| !app.ctl(*id).is_null())
+}
+
+pub fn run() {
+    unsafe {
+        // Single instance: two elevated copies must never operate on
+        // the same drive at once.
+        let mutex = CreateMutexW(
+            std::ptr::null_mut(),
+            0,
+            wide("Local\\BootraSingleInstance").as_ptr(),
+        );
+        let mutex_err = GetLastError();
+        // 183 = ERROR_ALREADY_EXISTS; a NULL handle with
+        // 5 = ERROR_ACCESS_DENIED means another (e.g. elevated)
+        // instance owns the mutex. Both mean already running.
+        if (!mutex.is_null() && mutex_err == 183) || (mutex.is_null() && mutex_err == 5) {
+            set_scale_dpi(GetDpiForSystem());
+            let fonts = Fonts::create();
+            show_modal_inner(
+                std::ptr::null_mut(),
+                "Bootra",
+                "Bootra is already running.",
+                "OK",
+                None,
+                &fonts,
+                false,
+                1,
+            );
+            fonts.delete();
+            return;
+        }
+        if !register_custom_classes() {
+            fatal_box("Bootra could not register its window classes and cannot start.");
+            return;
+        }
+        set_scale_dpi(GetDpiForSystem());
+        fit_scale_to_work_area();
+        let fonts = Fonts::create();
+        let class_name = wide("BootraMain");
+        let class = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: Some(wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: GetModuleHandleW(std::ptr::null()),
+            h_icon: app_icon(),
+            h_cursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbr_background: cached_brush(COL_BG),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+        };
+        if RegisterClassW(&class) == 0 && GetLastError() != 1410 {
+            fatal_box("Bootra could not register its main window class and cannot start.");
+            return;
+        }
+
+        let log_file = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("Bootra.log")));
+        if let Some(path) = &log_file {
+            // Rotate a huge log instead of growing forever.
+            if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 5_000_000 {
+                let _ = std::fs::write(path, "");
+            }
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path);
+        }
+
+        let mut app = Box::new(App {
+            hwnd: std::ptr::null_mut(),
+            fonts,
+            disks: Vec::new(),
+            busy: false,
+            updating: false,
+            progress_tick: 0,
+            status_text: "Bootra on device: -".into(),
+            log_file,
+            refresh_gen: 0,
+            status_gen: 0,
+            probe_state: None,
+            refreshing: false,
+            refresh_again: false,
+            selection_lost: false,
+            list_stale: true,
+            modal_depth: 0,
+            timeout_focused: false,
+            pending: Vec::new(),
+            pending_dpi: None,
+        });
+
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: sc(WIN_W),
+            bottom: sc(WIN_H),
+        };
+        AdjustWindowRectExForDpi(&mut rect, style, 0, 0, current_dpi());
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (pos_x, pos_y) = centered_in_work(w, h);
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            wide(&format!("Bootra {APP_VERSION}")).as_ptr(),
+            style,
+            pos_x,
+            pos_y,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            fatal_box(&format!(
+                "Bootra could not create its main window (error {}).",
+                GetLastError()
+            ));
+            return;
+        }
+        app.hwnd = hwnd;
+        let window_dpi = GetDpiForWindow(hwnd);
+        if window_dpi != 0 && sc(96) != window_dpi as i32 {
+            set_scale_dpi(window_dpi);
+            fit_scale_to_work_area();
+            let old = std::mem::replace(&mut app.fonts, Fonts::create());
+            old.delete();
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: sc(WIN_W),
+                bottom: sc(WIN_H),
+            };
+            AdjustWindowRectExForDpi(&mut rect, style, 0, 0, current_dpi());
+            let (w2, h2) = (rect.right - rect.left, rect.bottom - rect.top);
+            let (pos_x, pos_y) = centered_in_work(w2, h2);
+            SetWindowPos(hwnd, std::ptr::null_mut(), pos_x, pos_y, w2, h2, 0x0014);
+        }
+        SetWindowLongPtrW(hwnd, -21, &mut *app as *mut App as isize);
+        if !create_controls(&app) {
+            let err = GetLastError();
+            SetWindowLongPtrW(hwnd, -21, 0);
+            DestroyWindow(hwnd);
+            fatal_box(&format!(
+                "Bootra could not create its controls (error {err})."
+            ));
+            return;
+        }
+        layout(&app);
+        // No list and no probe yet: both actions start disabled,
+        // Update until a probe proves a Bootra drive.
+        app.refresh_action_state();
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetFocus(app.ctl(ID_DISK_COMBO));
+        SetTimer(hwnd, 1, 120, std::ptr::null_mut());
+
+        app.log(&format!("Bootra {APP_VERSION} started."));
+        app.log("Only USB drives are listed; internal disks are never touched.");
+        refresh_disks(&mut app);
+
+        let mut msg = Msg::default();
+        loop {
+            let got = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if got <= 0 {
+                break;
+            }
+            if msg.message == WM_KEYDOWN && msg.w_param == 0x0D && is_custom_control(GetFocus()) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        drop(app);
+    }
+}
