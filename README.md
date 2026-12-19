@@ -169,3 +169,14 @@ v0.7.4. Proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legac
 ---
 
 Built by KiA Ashkan, with the help of Muse.
+
+## ❤️ Support Bootra
+
+Bootra is free. If it helps you and you'd like to support its development, you can donate here:
+
+- **Coin:** GRAM
+- **Network:** TON — please send **only GRAM on the TON network** to this address. Sending a different coin, or using a different network, will lose the funds.
+
+```
+UQB6Wphj-CHN1kSwU5fzgMUval6SdJljEhX-52q5qP-yKbTg
+```
