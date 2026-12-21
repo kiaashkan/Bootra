@@ -515,9 +515,7 @@ switch ($Mode) {
             if !intact {
                 drop(file);
                 let _ = std::fs::remove_file(&script_path);
-                return Err(
-                    "Helper script changed before it could run; operation stopped.".into(),
-                );
+                return Err("Helper script changed before it could run; operation stopped.".into());
             }
             Some(file)
         };
@@ -655,8 +653,14 @@ switch ($Mode) {
         log: Log,
     ) -> Result<String, String> {
         let mut full: Vec<(&str, String)> = env.to_vec();
-        full.push(("BOOTRA_EXPECT_UNIQUE_ID", snapshot.unique_id.trim().to_string()));
-        full.push(("BOOTRA_EXPECT_SERIAL", snapshot.serial_number.trim().to_string()));
+        full.push((
+            "BOOTRA_EXPECT_UNIQUE_ID",
+            snapshot.unique_id.trim().to_string(),
+        ));
+        full.push((
+            "BOOTRA_EXPECT_SERIAL",
+            snapshot.serial_number.trim().to_string(),
+        ));
         full.push(("BOOTRA_EXPECT_SIZE", snapshot.size.to_string()));
         ps_helper(mode, &full, description, log)
     }
@@ -1022,13 +1026,9 @@ switch ($Mode) {
         // Unique temp name + create_new: a pre-planted symlink or
         // stale file at a predictable name can never redirect this
         // elevated write onto another file.
-        static TMP_COUNTER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!(
-            "bootra-tmp-{}-{n}",
-            std::process::id()
-        ));
+        let tmp = path.with_extension(format!("bootra-tmp-{}-{n}", std::process::id()));
         let write_tmp = (|| -> Result<(), String> {
             use std::io::Write as _;
             let mut file = std::fs::OpenOptions::new()
@@ -1098,11 +1098,7 @@ switch ($Mode) {
             write_file(&rel(&boot_root, "EFI\\Boot\\bootia32.efi"), GRUB_IA32, log)?;
         }
         for root in [&boot_root, &data_root] {
-            write_file(
-                &rel(root, "boot\\grub\\grubenv"),
-                &grubenv_content(),
-                log,
-            )?;
+            write_file(&rel(root, "boot\\grub\\grubenv"), &grubenv_content(), log)?;
             write_file(&rel(root, "bootra\\wimboot"), WIMBOOT, log)?;
             write_file(&rel(root, "bootra\\wimboot.i386"), WIMBOOT_I386, log)?;
             write_file(
@@ -1167,7 +1163,6 @@ switch ($Mode) {
         Ok(())
     }
 
-
     /// Generates bootra\BCD-win7 with the host's own bcdedit.exe: a
     /// WinPE ramdisk BCD with testsigning ON, used only for
     /// Windows 7/Vista-era install media (GRUB heuristic: no
@@ -1181,8 +1176,7 @@ switch ($Mode) {
     fn write_win7_bcd(boot_root: &Path, log: Log) {
         let dir = rel(boot_root, "bootra");
         let target = dir.join("BCD-win7");
-        static BCD_COUNTER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static BCD_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let bn = BCD_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!("BCD-win7-{}-{bn}.tmp", std::process::id()));
         let Some(sysdir) = raw::system_directory() else {
@@ -1207,11 +1201,47 @@ switch ($Mode) {
         let store = tmp.to_string_lossy().into_owned();
         let result = (|| -> Result<(), String> {
             run(&["/createstore", &store])?;
-            run(&["/store", &store, "/create", "{bootmgr}", "/d", "Windows Boot Manager"])?;
-            run(&["/store", &store, "/create", "{ramdiskoptions}", "/d", "Ramdisk options"])?;
-            run(&["/store", &store, "/set", "{ramdiskoptions}", "ramdisksdidevice", "boot"])?;
-            run(&["/store", &store, "/set", "{ramdiskoptions}", "ramdisksdipath", "\\boot\\boot.sdi"])?;
-            let created = run(&["/store", &store, "/create", "/d", "Windows Setup", "/application", "osloader"])?;
+            run(&[
+                "/store",
+                &store,
+                "/create",
+                "{bootmgr}",
+                "/d",
+                "Windows Boot Manager",
+            ])?;
+            run(&[
+                "/store",
+                &store,
+                "/create",
+                "{ramdiskoptions}",
+                "/d",
+                "Ramdisk options",
+            ])?;
+            run(&[
+                "/store",
+                &store,
+                "/set",
+                "{ramdiskoptions}",
+                "ramdisksdidevice",
+                "boot",
+            ])?;
+            run(&[
+                "/store",
+                &store,
+                "/set",
+                "{ramdiskoptions}",
+                "ramdisksdipath",
+                "\\boot\\boot.sdi",
+            ])?;
+            let created = run(&[
+                "/store",
+                &store,
+                "/create",
+                "/d",
+                "Windows Setup",
+                "/application",
+                "osloader",
+            ])?;
             let guid = created
                 .split(|c| c == '{' || c == '}')
                 .nth(1)
@@ -1219,8 +1249,14 @@ switch ($Mode) {
                 .filter(|g| g.len() == 38)
                 .ok_or_else(|| format!("bcdedit did not return a loader GUID: {created}"))?;
             for (key, value) in [
-                ("device", "ramdisk=[boot]\\sources\\boot.wim,{ramdiskoptions}"),
-                ("osdevice", "ramdisk=[boot]\\sources\\boot.wim,{ramdiskoptions}"),
+                (
+                    "device",
+                    "ramdisk=[boot]\\sources\\boot.wim,{ramdiskoptions}",
+                ),
+                (
+                    "osdevice",
+                    "ramdisk=[boot]\\sources\\boot.wim,{ramdiskoptions}",
+                ),
                 ("path", "\\windows\\system32\\boot\\winload.exe"),
                 ("systemroot", "\\windows"),
                 ("detecthal", "yes"),
@@ -1290,10 +1326,7 @@ switch ($Mode) {
                 set_file_attributes(&path, FILE_ATTRIBUTE_NORMAL)?;
             }
             write_file(&path, bytes, log)?;
-            set_file_attributes(
-                &path,
-                FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
-            )?;
+            set_file_attributes(&path, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)?;
         }
         notify_explorer_drive_icon(data_root);
         Ok(())
@@ -1619,6 +1652,46 @@ switch ($Mode) {
         first_partition_offset_bytes: u64,
         log: Log,
     ) -> Result<(), String> {
+        let read_layout = || -> Result<Vec<(i64, i64, i64)>, String> {
+            let out = ps_helper_for_disk(
+                snapshot,
+                "Partitions",
+                &[("BOOTRA_DISK_NUMBER", snapshot.number.to_string())],
+                "Re-read partitions before Legacy boot write",
+                log,
+            )?;
+            let partitions: Vec<PartitionInfo> = json_array(&out, "partition layout")?
+                .iter()
+                .map(PartitionInfo::from_json)
+                .collect();
+            if partitions.len() != 2 {
+                return Err(format!(
+                    "Legacy boot write stopped: expected exactly two partitions, found {}. The disk layout changed; run Prepare or Update again.",
+                    partitions.len()
+                ));
+            }
+            let mut layout: Vec<(i64, i64, i64)> = partitions
+                .iter()
+                .map(|p| (p.partition_number, p.offset, p.size))
+                .collect();
+            layout.sort_by_key(|item| item.0);
+            if layout
+                .iter()
+                .any(|(_, offset, size)| *offset <= 0 || *size <= 0)
+            {
+                return Err(format!(
+                    "Legacy boot write stopped: the first partition offset changed from byte {first_partition_offset_bytes}. Nothing was written; run Prepare or Update again."
+                ));
+            }
+            if layout.iter().map(|(_, offset, _)| *offset).min()
+                != Some(first_partition_offset_bytes as i64)
+            {
+                return Err(format!(
+                    "Legacy boot write stopped: the first partition offset changed from byte {first_partition_offset_bytes}. Nothing was written; run Prepare or Update again."
+                ));
+            }
+            Ok(layout)
+        };
         if !core_fits_before(
             GRUB_CORE_IMG.len(),
             settings.partition_style,
@@ -1635,6 +1708,20 @@ switch ($Mode) {
                 current.partition_style
             ));
         }
+        // Re-read the partition layout immediately before a raw-sector
+        // write. A concurrent repartition must abort instead of letting
+        // core.img land inside a newly changed volume.
+        let expected_layout = read_layout()?;
+        let assert_layout = || -> Result<(), String> {
+            let current_layout = read_layout()?;
+            if current_layout != expected_layout {
+                return Err(
+                    "Legacy boot write stopped: the partition layout changed after the operation began. Nothing more was written; run Prepare or Update again."
+                        .into(),
+                );
+            }
+            Ok(())
+        };
         log_line(log, "Writing Legacy (BIOS) boot code...");
         let drive = raw::open_physical_drive(snapshot.number)
             .map_err(|e| format!("Legacy boot write: {e}"))?;
@@ -1645,12 +1732,15 @@ switch ($Mode) {
                     .into(),
             );
         }
+        assert_layout()?;
         let sector0 = raw::read_sectors(&drive, 0, 1)
             .map_err(|e| format!("Legacy boot write, reading sector 0: {e}"))?;
         let core_lba = settings.partition_style.core_lba();
         let core = patch_core_img(GRUB_CORE_IMG, core_lba);
+        assert_layout()?;
         raw::write_sectors(&drive, core_lba, &core)
             .map_err(|e| format!("Legacy boot write, core image at sector {core_lba}: {e}"))?;
+        assert_layout()?;
         let boot = patch_boot_img(GRUB_BOOT_IMG, &sector0, core_lba);
         raw::write_sectors(&drive, 0, &boot)
             .map_err(|e| format!("Legacy boot write, sector 0: {e}"))?;
@@ -1777,7 +1867,45 @@ switch ($Mode) {
             return Err(FindPreparedError::DataLetterMissing);
         };
         match read_marker_code(&marker_path) {
-            MarkerCode::Fixed => Ok(layout),
+            MarkerCode::Fixed => {
+                // The placeholder fixed code is intentionally not secret;
+                // require the same strict layout and a Bootra boot config
+                // fingerprint too, so a random matching marker alone cannot
+                // authorize Update writes.
+                let boot_config = if let Some(letter) = layout.boot_letter.as_ref() {
+                    PathBuf::from(format!("{letter}:\\")).join("bootra\\grub.cfg")
+                } else if let Some(partition) = partitions
+                    .iter()
+                    .find(|p| p.partition_number == layout.boot_partition)
+                {
+                    if partition.access_path.is_empty() {
+                        return Err(FindPreparedError::WrongCode);
+                    }
+                    PathBuf::from(&partition.access_path).join("bootra\\grub.cfg")
+                } else {
+                    return Err(FindPreparedError::WrongCode);
+                };
+                let config = {
+                    use std::io::Read as _;
+                    let Ok(mut file) = std::fs::File::open(&boot_config) else {
+                        return Err(FindPreparedError::WrongCode);
+                    };
+                    let mut buf = Vec::new();
+                    if file.take(64 * 1024 + 1).read_to_end(&mut buf).is_err()
+                        || buf.len() > 64 * 1024
+                    {
+                        return Err(FindPreparedError::WrongCode);
+                    }
+                    String::from_utf8(buf).unwrap_or_default()
+                };
+                if !config.starts_with("# Bootra ")
+                    || !config.contains(DATA_MARKER)
+                    || !config.contains("set found=0")
+                {
+                    return Err(FindPreparedError::WrongCode);
+                }
+                Ok(layout)
+            }
             MarkerCode::Missing => Err(FindPreparedError::MarkerMissing),
             MarkerCode::Wrong => Err(FindPreparedError::WrongCode),
         }
@@ -1788,8 +1916,7 @@ switch ($Mode) {
         log: Log,
         restore_data_letter: bool,
     ) -> Result<PreparedLayout, String> {
-        find_prepared_inner(snapshot, log, restore_data_letter)
-            .map_err(|e| e.message())
+        find_prepared_inner(snapshot, log, restore_data_letter).map_err(|e| e.message())
     }
 
     /// Read-only probe for the GUI: is the selected drive one
@@ -1804,9 +1931,7 @@ switch ($Mode) {
         let quiet: LogFn = std::sync::Arc::new(|_: &str| {});
         match find_prepared_inner(snapshot, &quiet, false) {
             Ok(_) => BootraProbe::Prepared,
-            Err(FindPreparedError::DataLetterMissing) => {
-                BootraProbe::PreparedDataLetterMissing
-            }
+            Err(FindPreparedError::DataLetterMissing) => BootraProbe::PreparedDataLetterMissing,
             Err(FindPreparedError::MarkerMissing) => BootraProbe::MarkerMissing,
             Err(FindPreparedError::WrongCode) => BootraProbe::WrongCode,
             Err(FindPreparedError::NotBootra) => BootraProbe::NotBootra,
@@ -1930,7 +2055,10 @@ switch ($Mode) {
         // partition must be exact too.
         for (relative, expected) in [
             ("bootra\\grub.cfg", grub_cfg_content(settings).into_bytes()),
-            ("bootra\\Bootra.ini", start_config_content(settings).into_bytes()),
+            (
+                "bootra\\Bootra.ini",
+                start_config_content(settings).into_bytes(),
+            ),
             ("bootra\\winpeshl.ini", winpeshl_ini_content().into_bytes()),
             ("bootra\\wimboot", WIMBOOT.to_vec()),
             ("bootra\\wimboot.i386", WIMBOOT_I386.to_vec()),
@@ -2023,9 +2151,7 @@ switch ($Mode) {
                 verify_boot_files(&letters.boot, &letters.data, settings, log)?;
                 let data_root = PathBuf::from(format!("{}:\\", letters.data));
                 if read_marker_code(&data_root.join(DATA_MARKER)) != MarkerCode::Fixed {
-                    return Err(
-                        "Verification failed: Bootra marker code missing or wrong".into(),
-                    );
+                    return Err("Verification failed: Bootra marker code missing or wrong".into());
                 }
                 verify_drive_icon_files(&data_root)?;
             }
@@ -2130,7 +2256,10 @@ switch ($Mode) {
         let letters = Letters {
             boot: boot_letter,
             // find_prepared(restoring) guarantees a data letter.
-            data: layout.data_letter.clone().ok_or_else(data_letter_missing_error)?,
+            data: layout
+                .data_letter
+                .clone()
+                .ok_or_else(data_letter_missing_error)?,
             boot_partition: layout.boot_partition,
             data_partition: layout.data_partition,
         };
@@ -2166,9 +2295,7 @@ switch ($Mode) {
                 verify_boot_files(&letters.boot, &letters.data, settings, log)?;
                 let data_root = PathBuf::from(format!("{}:\\", letters.data));
                 if read_marker_code(&data_root.join(DATA_MARKER)) != MarkerCode::Fixed {
-                    return Err(
-                        "Verification failed: Bootra marker code missing or wrong".into(),
-                    );
+                    return Err("Verification failed: Bootra marker code missing or wrong".into());
                 }
                 verify_drive_icon_files(&data_root)?;
             }
@@ -2195,7 +2322,72 @@ switch ($Mode) {
         // Legacy: remove BOTH letters, write raw, restore only data.
         // Our own working directory must not sit on either volume.
         let saved_cwd = std::env::current_dir().ok();
-        if std::env::set_current_dir(std::env::temp_dir()).is_err() {
+        // Never use the environment-selected temp directory here: TEMP
+        // or TMP can itself point at the USB being modified. Prefer the
+        // real Windows system directory (outside the target disk).
+        let safe_cwd = match raw::system_directory()
+            .and_then(|dir| dir.parent().map(|parent| parent.to_path_buf()))
+        {
+            Some(dir) => {
+                let safe_letter = dir
+                    .components()
+                    .next()
+                    .and_then(|component| component.as_os_str().to_str().map(str::to_string))
+                    .unwrap_or_default();
+                let clean_letter = safe_letter.trim_end_matches([':', '\\']);
+                if clean_letter.len() == 1 && clean_letter.chars().all(|c| c.is_ascii_alphabetic())
+                {
+                    let out = ps_helper(
+                        "LetterDisk",
+                        &[("BOOTRA_LETTER", clean_letter.to_string())],
+                        "Verify safe working directory is outside the selected disk",
+                        log,
+                    );
+                    match out {
+                        Ok(out) => {
+                            let owner = out.trim().split(',').next().unwrap_or("").trim();
+                            if owner.parse::<i64>().ok() == Some(snapshot.number) {
+                                if let Some(cwd) = &saved_cwd {
+                                    let _ = std::env::set_current_dir(cwd);
+                                }
+                                return Err(
+                                    "Boot files were updated, but the Legacy boot code was not rewritten (the safe working directory was on the USB drive). Your ISO files were not touched."
+                                        .into(),
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(cwd) = &saved_cwd {
+                                let _ = std::env::set_current_dir(cwd);
+                            }
+                            return Err(
+                                "Boot files were updated, but the Legacy boot code was not rewritten (could not verify a safe working directory outside the USB drive). Your ISO files were not touched."
+                                    .into(),
+                            );
+                        }
+                    }
+                } else {
+                    if let Some(cwd) = &saved_cwd {
+                        let _ = std::env::set_current_dir(cwd);
+                    }
+                    return Err(
+                        "Boot files were updated, but the Legacy boot code was not rewritten (could not identify a safe working directory outside the USB drive). Your ISO files were not touched."
+                            .into(),
+                    );
+                }
+                dir
+            }
+            None => {
+                if let Some(cwd) = &saved_cwd {
+                    let _ = std::env::set_current_dir(cwd);
+                }
+                return Err(
+                    "Boot files were updated, but the Legacy boot code was not rewritten (could not find a safe working directory outside the USB drive). Your ISO files were not touched."
+                        .into(),
+                );
+            }
+        };
+        if std::env::set_current_dir(&safe_cwd).is_err() {
             return Err(
                 "Boot files were updated, but the Legacy boot code was not rewritten (could not move the working directory off the USB drive). Your ISO files were not touched."
                     .into(),

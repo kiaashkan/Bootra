@@ -237,11 +237,7 @@ mod imp {
         // "Could not run sc.exe ... error 2", ImDisk never
         // started, imdisk.exe exit 4 = driver not installed).
         // The service is created/started through these APIs.
-        fn OpenSCManagerW(
-            machine: *const u16,
-            database: *const u16,
-            access: u32,
-        ) -> Handle;
+        fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> Handle;
         fn CreateServiceW(
             sc_manager: Handle,
             service_name: *const u16,
@@ -264,11 +260,7 @@ mod imp {
         // Power fallback without shutdown.exe (not guaranteed in
         // install PE either): ExitWindowsEx + shutdown privilege.
         fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
-        fn LookupPrivilegeValueW(
-            system: *const u16,
-            name: *const u16,
-            luid: *mut Luid,
-        ) -> i32;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut Luid) -> i32;
         fn AdjustTokenPrivileges(
             token: Handle,
             disable_all: i32,
@@ -433,6 +425,7 @@ mod imp {
         ptr: *mut T,
         cap: usize,
         len: usize,
+        truncated: bool,
     }
 
     impl<T: Copy> Buf<T> {
@@ -442,7 +435,12 @@ mod imp {
             if ptr.is_null() {
                 unsafe { ExitProcess(5) }
             }
-            Buf { ptr, cap, len: 0 }
+            Buf {
+                ptr,
+                cap,
+                len: 0,
+                truncated: false,
+            }
         }
 
         fn as_slice(&self) -> &[T] {
@@ -454,11 +452,18 @@ mod imp {
             if self.len + 1 < self.cap {
                 unsafe { *self.ptr.add(self.len) = value };
                 self.len += 1;
+            } else {
+                self.truncated = true;
             }
         }
 
         fn clear(&mut self) {
             self.len = 0;
+            self.truncated = false;
+        }
+
+        fn is_truncated(&self) -> bool {
+            self.truncated
         }
     }
 
@@ -661,7 +666,7 @@ mod imp {
     /// Joins a base path ("E:\\" or "E:\\dir") with a relative
     /// component that may itself contain backslashes.
     fn path_join(base: &WBuf, rel: &str) -> WBuf {
-        let mut out = WBuf::with_cap(1024);
+        let mut out = WBuf::with_cap(32768);
         out.push_buf(base);
         let needs_sep =
             !out.is_empty() && out.as_slice()[out.len - 1] != '\\' as u16 && !rel.starts_with('\\');
@@ -702,7 +707,7 @@ mod imp {
         if file as isize == INVALID_HANDLE {
             return None;
         }
-        let mut out = BBuf::with_cap(16384);
+        let mut out = BBuf::with_cap(32768);
         let mut chunk = [0u8; 2048];
         loop {
             let mut read: u32 = 0;
@@ -1261,9 +1266,8 @@ mod imp {
         {
             let mut luid = Luid { low: 0, high: 0 };
             let priv_name = w("SeShutdownPrivilege");
-            if unsafe {
-                LookupPrivilegeValueW(core::ptr::null(), priv_name.as_ptr(), &mut luid)
-            } != 0
+            if unsafe { LookupPrivilegeValueW(core::ptr::null(), priv_name.as_ptr(), &mut luid) }
+                != 0
             {
                 let privileges = TokenPrivileges {
                     privilege_count: 1,
@@ -1727,11 +1731,7 @@ mod imp {
     /// that fails because ImDisk is already installed (e.g. on a
     /// retry) is recorded and included in the error dialog if
     /// mounting then fails.
-    fn mount_iso_imdisk(
-        boot: Option<&WBuf>,
-        iso: &WBuf,
-        arch: &str,
-    ) -> Result<char, WBuf> {
+    fn mount_iso_imdisk(boot: Option<&WBuf>, iso: &WBuf, arch: &str) -> Result<char, WBuf> {
         let sys32 = system32();
         let mut notes = msg_buf();
         let mut source_name = WBuf::with_cap(256);
@@ -2056,7 +2056,7 @@ mod imp {
     }
 
     fn join_wide(base: &WBuf, rel: &WBuf) -> WBuf {
-        let mut out = WBuf::with_cap(1024);
+        let mut out = WBuf::with_cap(32768);
         out.push_buf(base);
         if !out.is_empty() && out.as_slice()[out.len - 1] != '\\' as u16 {
             out.push_str("\\");
@@ -2064,7 +2064,6 @@ mod imp {
         out.push_buf(rel);
         out
     }
-
 
     // xHCI98 3.6.0.0 generic USB 3.0 host controller driver
     // (GPL-2.0-or-later, https://github.com/yeokm1/xhci98),
@@ -2149,7 +2148,9 @@ mod imp {
         xml.push_bytes(arch_name.as_bytes());
         xml.push_bytes(b"\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\r\n<DriverPaths><PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"1\"><Path>");
         xml.push_utf8_wide(dir.as_slice());
-        xml.push_bytes(b"</Path></PathAndCredentials></DriverPaths>\r\n</component>\r\n</settings>\r\n");
+        xml.push_bytes(
+            b"</Path></PathAndCredentials></DriverPaths>\r\n</component>\r\n</settings>\r\n",
+        );
         // windowsPE DriverPaths only loads the driver into PE.
         // Staging it into the offline (installed) image needs the
         // NonWinPE component in the offlineServicing pass, or USB
@@ -2158,7 +2159,9 @@ mod imp {
         xml.push_bytes(arch_name.as_bytes());
         xml.push_bytes(b"\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\r\n<DriverPaths><PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"1\"><Path>");
         xml.push_utf8_wide(dir.as_slice());
-        xml.push_bytes(b"</Path></PathAndCredentials></DriverPaths>\r\n</component>\r\n</settings>\r\n");
+        xml.push_bytes(
+            b"</Path></PathAndCredentials></DriverPaths>\r\n</component>\r\n</settings>\r\n",
+        );
         if cfg!(target_arch = "x86_64") {
             xml.push_bytes(b"<settings pass=\"specialize\">\r\n<component name=\"Microsoft-Windows-Deployment\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\r\n<RunSynchronous><RunSynchronousCommand wcm:action=\"add\"><Order>1</Order><Path>cmd /c bcdedit /set testsigning on</Path></RunSynchronousCommand></RunSynchronous>\r\n</component>\r\n</settings>\r\n");
         }
@@ -2248,7 +2251,7 @@ mod imp {
         listing: &mut WBuf,
     ) {
         // ISO files in this folder.
-        let mut pattern = WBuf::with_cap(1024);
+        let mut pattern = WBuf::with_cap(32768);
         pattern.push_buf(data);
         pattern.push_buf(rel_dir);
         pattern.push_str("*.iso");
@@ -2262,7 +2265,7 @@ mod imp {
                         nlen += 1;
                     }
                     *count += 1;
-                    let mut rel = WBuf::with_cap(1024);
+                    let mut rel = WBuf::with_cap(32768);
                     rel.push_buf(rel_dir);
                     rel.push_wide(&data_w.file_name[..nlen]);
                     if first.is_none() {
@@ -2284,7 +2287,7 @@ mod imp {
         }
         // Subfolders, recursively. Reparse points (junctions) are
         // not followed, so the walk cannot loop.
-        let mut pattern = WBuf::with_cap(1024);
+        let mut pattern = WBuf::with_cap(32768);
         pattern.push_buf(data);
         pattern.push_buf(rel_dir);
         pattern.push_str("*");
@@ -2306,7 +2309,7 @@ mod imp {
                     || wide_eq_ascii_ignore_case(name, "$RECYCLE.BIN")
                     || wide_eq_ascii_ignore_case(name, "System Volume Information");
                 if !skip {
-                    let mut sub = WBuf::with_cap(1024);
+                    let mut sub = WBuf::with_cap(32768);
                     sub.push_buf(rel_dir);
                     sub.push_wide(name);
                     sub.push_str("\\");
@@ -2382,7 +2385,18 @@ mod imp {
                 boot.as_ref()
                     .and_then(|b| read_file(&path_join(b, "boot\\grub\\grubenv")))
             });
-        let mut iso_rel = WBuf::with_cap(1024);
+        if env_bytes
+            .as_ref()
+            .map(|buf| buf.is_truncated())
+            .unwrap_or(false)
+        {
+            let mut message = msg_buf();
+            message.push_str(
+                "Stage: read selected ISO.\r\nBootra environment data is too large or truncated.",
+            );
+            return Err(message);
+        }
+        let mut iso_rel = WBuf::with_cap(32768);
         let mut found = false;
         if let Some(grubenv) = &env_bytes {
             for_each_line(grubenv.as_slice(), |line| {
@@ -2428,7 +2442,7 @@ mod imp {
             }
         }
         let iso_rel_trimmed = {
-            let mut rel = WBuf::with_cap(1024);
+            let mut rel = WBuf::with_cap(32768);
             let units = iso_rel.as_slice();
             let start = if units.first() == Some(&('\\' as u16)) {
                 1
@@ -2439,6 +2453,11 @@ mod imp {
             rel
         };
         let mut iso_full = join_wide(&data, &iso_rel_trimmed);
+        if iso_rel.is_truncated() || iso_rel_trimmed.is_truncated() || iso_full.is_truncated() {
+            let mut message = msg_buf();
+            message.push_str("Stage: read selected ISO.\r\nSelected ISO path is too long.");
+            return Err(message);
+        }
         if !file_exists(&iso_full) {
             // The first data-partition match does not hold the
             // selected ISO (e.g. several Bootra drives attached);
@@ -2491,7 +2510,9 @@ mod imp {
                 // Still mounted, but no usable setup.exe for this
                 // architecture; remounting would not change that.
                 let mut message = msg_buf();
-                message.push_str("Stage: verify mounted ISO.\r\nsetup.exe not found on the mounted ISO (");
+                message.push_str(
+                    "Stage: verify mounted ISO.\r\nsetup.exe not found on the mounted ISO (",
+                );
                 message.push_char(letter);
                 message.push_str(":).");
                 return Err(message);
@@ -2558,7 +2579,9 @@ mod imp {
             Some(setup) => Ok((setup, unattend)),
             None => {
                 let mut message = msg_buf();
-                message.push_str("Stage: verify mounted ISO.\r\nsetup.exe not found on the mounted ISO (");
+                message.push_str(
+                    "Stage: verify mounted ISO.\r\nsetup.exe not found on the mounted ISO (",
+                );
                 message.push_char(letter);
                 message.push_str(":).");
                 Err(message)

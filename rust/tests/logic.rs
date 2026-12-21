@@ -102,7 +102,15 @@ fn disk_identity_rules() {
     assert!(!disk_identity_match(&disk_snapshot(&anon), &anon).ok);
     // Snapshot ids are trimmed (whitespace-only becomes empty) and
     // comparison stays case-sensitive.
-    let padded = disk("USB", false, false, Some(2), 16_000_000_000, "  uid-1 ", "\tser-1\n");
+    let padded = disk(
+        "USB",
+        false,
+        false,
+        Some(2),
+        16_000_000_000,
+        "  uid-1 ",
+        "\tser-1\n",
+    );
     let snap = disk_snapshot(&padded);
     assert_eq!(snap.unique_id, "uid-1");
     assert_eq!(snap.serial_number, "ser-1");
@@ -202,21 +210,22 @@ fn grub_config_scans_isos_and_boots_wimboot() {
     );
     // legacywin must be computed AFTER kind is final (dual-arch
     // x64/x86 setup detection), or Win7 dual ISOs miss BCD-win7.
-    assert!(
-        cfg.find("/x86/sources/install.swm").unwrap()
-            < cfg.find("set legacywin=0").unwrap()
-    );
+    assert!(cfg.find("/x86/sources/install.swm").unwrap() < cfg.find("set legacywin=0").unwrap());
     // v0.6.4: no `return` in menuentries (does not reliably stop
     // execution there; loading screen printed after a fatal error
     // on real hardware), fresh datadev re-derivation at entry time,
     // one loopback retry, diagnostics on failure, ARM64 explanation.
     assert!(!cfg.contains("\n                return\n"));
     assert!(!cfg.contains("set iso_full=\"$2\""));
-    for needle in ["set bootra_ok=1","set bootra_ok=0",
-      "search --no-floppy --file /BootraCopyMode.txt --set=datadev",
-      "iso=$iso_full datadev=$datadev bootdev=$bootdev",
-      "ARM64 - not supported"]{
-      assert!(cfg.contains(needle),"missing {needle}");}
+    for needle in [
+        "set bootra_ok=1",
+        "set bootra_ok=0",
+        "search --no-floppy --file /BootraCopyMode.txt --set=datadev",
+        "iso=$iso_full datadev=$datadev bootdev=$bootdev",
+        "ARM64 - not supported",
+    ] {
+        assert!(cfg.contains(needle), "missing {needle}");
+    }
     assert!(cfg.contains("if [ ! -f ($bootdev)/bootra/grub.cfg ]; then"));
     assert!(cfg.contains("set prefix=($bootdev)/bootra"));
     assert!(cfg.contains("if [ ! -f ($bootdev)/bootra/wimboot ]; then"));
@@ -228,25 +237,29 @@ fn grub_config_scans_isos_and_boots_wimboot() {
     // injected helper; other WinPE/recovery media boots boot.wim
     // alone so its own shell launches; no-boot.wim ISOs are listed
     // as not bootable with an explanation instead of vanishing.
-    for needle in ["/boot/boot.wim",
-      "set kind=\"winpe\"",
-      "if [ -e (loop)/setup.exe ]; then set kind=\"setup\"; fi",
-      "if [ -e (loop)/sources/setup.exe ]; then set kind=\"setup\"; fi",
-      "if [ -e (loop)/sources/install.wim ]; then set kind=\"setup\"; fi",
-      "if [ -e (loop)/sources/install.esd ]; then set kind=\"setup\"; fi",
-      "if [ -e (loop)/sources/install.swm ]; then set kind=\"setup\"; fi",
-      "if [ -e (loop)/x64/sources/install.wim ]; then set kind=\"setup\"; fi",
-      "if [ -e (loop)/x86/sources/install.wim ]; then set kind=\"setup\"; fi",
-      "menuentry \"$label\" \"$isofile\" \"$plain\" \"$wim\" \"$kind\"",
-      "set kind=\"$5\"",
-      "  Loading WinPE...",
-      // WinPE branch: boot.wim only, no winpeshl/helper override,
-      // on Legacy and both UEFI arches; initrd stays last.
-      "initrd16 newc:boot.wim:($loopdev)$wim_path\n",
-      "initrd newc:boot.wim:($loopdev)$wim_path\n",
-      "(not bootable)","This ISO cannot be booted.",
-      "driver-pack ISO"]{
-      assert!(cfg.contains(needle),"missing {needle}");}
+    for needle in [
+        "/boot/boot.wim",
+        "set kind=\"winpe\"",
+        "if [ -e (loop)/setup.exe ]; then set kind=\"setup\"; fi",
+        "if [ -e (loop)/sources/setup.exe ]; then set kind=\"setup\"; fi",
+        "if [ -e (loop)/sources/install.wim ]; then set kind=\"setup\"; fi",
+        "if [ -e (loop)/sources/install.esd ]; then set kind=\"setup\"; fi",
+        "if [ -e (loop)/sources/install.swm ]; then set kind=\"setup\"; fi",
+        "if [ -e (loop)/x64/sources/install.wim ]; then set kind=\"setup\"; fi",
+        "if [ -e (loop)/x86/sources/install.wim ]; then set kind=\"setup\"; fi",
+        "menuentry \"$label\" \"$isofile\" \"$plain\" \"$wim\" \"$kind\"",
+        "set kind=\"$5\"",
+        "  Loading WinPE...",
+        // WinPE branch: boot.wim only, no winpeshl/helper override,
+        // on Legacy and both UEFI arches; initrd stays last.
+        "initrd16 newc:boot.wim:($loopdev)$wim_path\n",
+        "initrd newc:boot.wim:($loopdev)$wim_path\n",
+        "(not bootable)",
+        "This ISO cannot be booted.",
+        "driver-pack ISO",
+    ] {
+        assert!(cfg.contains(needle), "missing {needle}");
+    }
     // The helper injection exists only in the setup branch: exactly
     // three injected initrd lines (Legacy, UEFI ia32, UEFI x64).
     assert_eq!(cfg.matches("newc:winpeshl.ini:").count(), 3);
@@ -256,13 +269,22 @@ fn grub_config_scans_isos_and_boots_wimboot() {
     // just root or a literal /ISO folder . Root patterns come first; each
     // depth/case pattern is distinct so nothing lists twice.
     assert!(!cfg.contains("for dir in"));
-    for needle in ["($datadev)/*.iso", "($datadev)/*/*.iso",
-      "($datadev)/*/*/*.ISO", "($datadev)/*/*/*/*.Iso",
-      "($datadev)/*/*/*/*/*.iso", "($datadev)/*/*/*/*/*/*.iso",
-      "($datadev)/*/*/*/*/*/*.IsO",
-      "'$RECYCLE.BIN'", "System Volume Information",
-      "set where=", "[$plain]"] {
-      assert!(cfg.contains(needle), "missing {needle}");
+    for needle in [
+        "($datadev)/*.iso",
+        "($datadev)/*/*.iso",
+        "($datadev)/*/*/*.ISO",
+        "($datadev)/*/*/*/*.Iso",
+        "($datadev)/*/*/*/*/*.iso",
+        "($datadev)/*/*/*/*/*/*.iso",
+        "($datadev)/*/*/*/*/*/*.IsO",
+        "'$RECYCLE.BIN'",
+        "System Volume Information",
+        "set where=",
+        "[$plain]",
+        "set unsafe_name=0",
+        "regexp --set=1:safe '^([^\"$]*)$'",
+    ] {
+        assert!(cfg.contains(needle), "missing {needle}");
     }
     assert!(!cfg.contains("($datadev)/*/*/*/*/*/*/*.iso"));
     assert_eq!(cfg.matches("($datadev)/").count(), 48);
@@ -359,6 +381,8 @@ fn winpe_start_is_gui_helper_no_console() {
         "depth >= 5",
         "\"$RECYCLE.BIN\"",
         "\"System Volume Information\"",
+        "is_truncated",
+        "32768",
     ] {
         assert!(helper.contains(needle), "missing {needle}");
     }
@@ -431,8 +455,7 @@ fn licenses_and_marker_text() {
     assert!(t.contains("LICENSES folder"));
     assert!(!t.contains("published with its"));
     assert!(!t.contains("source is published"));
-    assert!(data_marker_content()
-        .contains("Copy your Windows or WinPE recovery ISO files"));
+    assert!(data_marker_content().contains("Copy your Windows or WinPE recovery ISO files"));
     // v0.5.3: no ISO folder is created; ISOs go in the root.
     assert!(data_marker_content().contains("root folder"));
     // Fixed code: same constant in every marker Prepare/Update writes.
@@ -475,10 +498,8 @@ fn licenses_and_marker_text() {
     assert!(bgra.chunks(4).any(|px| px[3] == 255));
     assert!(bgra.chunks(4).any(|px| px[3] > 0 && px[3] < 255));
     // Header draws it alpha-blended, never the white-background BMP.
-    let gui = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui.rs"),
-    )
-    .unwrap();
+    let gui =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui.rs")).unwrap();
     assert!(gui.contains("AlphaBlend") && gui.contains("bootra-logo.bgra"));
     assert!(!gui.contains("bootra-logo.bmp"));
 }
@@ -879,8 +900,9 @@ fn full_settings_matrix_prepare_update_transitions() {
                         reference.verify_after_write = true;
                         assert_eq!(grub_cfg_content(&s), grub_cfg_content(&reference));
                         let want_timeout = if timeout == 0 { -1 } else { timeout };
-                        assert!(grub_cfg_content(&s)
-                            .contains(&format!("set timeout={want_timeout}\n")));
+                        assert!(
+                            grub_cfg_content(&s).contains(&format!("set timeout={want_timeout}\n"))
+                        );
                         // Bypass reaches Bootra.ini and nothing else.
                         assert_eq!(
                             start_config_content(&s),
@@ -941,10 +963,9 @@ fn full_settings_matrix_prepare_update_transitions() {
     // Engine source guards for the matrix cells that only exist on
     // Windows: GPT boot partition gets the real ESP type; EFI files
     // written iff not Legacy-only; removed iff Legacy-only.
-    let engine = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine.rs"),
-    )
-    .unwrap();
+    let engine =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine.rs"))
+            .unwrap();
     assert!(engine.contains("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"));
     assert!(engine.contains("if settings.boot_mode != BootMode::Legacy"));
     assert!(engine.contains("if settings.boot_mode == BootMode::Legacy"));
@@ -1213,7 +1234,7 @@ fn fixed_code_gate_no_legacy_migration() {
     assert_eq!(classify_marker_content(&good), MarkerCode::Fixed);
     // Wrong code, altered code, code as substring only: wrong.
     for bad in [
-        "Bootra code: BOOTRA-CODE-REPLACE-WITH-YOUR-OWN\r\n".to_string(),
+        "Bootra code: BOOTRA-CODE-WITH-DIFFERENT-VALUE\r\n".to_string(),
         format!("Bootra code: {BOOTRA_FIXED_CODE}X\r\n"),
         format!("x{BOOTRA_FIXED_CODE}\r\n"),
         format!("Bootra code:{BOOTRA_FIXED_CODE}\r\n"),
@@ -1227,23 +1248,21 @@ fn fixed_code_gate_no_legacy_migration() {
     assert_eq!(classify_marker_content(legacy), MarkerCode::Wrong);
     // Prepare and Update both write the marker with the code:
     // engine source guard (Windows-only paths).
-    let engine = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine.rs"),
-    )
-    .unwrap();
+    let engine =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine.rs"))
+            .unwrap();
     assert!(engine.contains("fn write_data_partition_files"));
     assert!(engine.contains("fn write_marker_file"));
     assert!(engine.contains("write_marker_file(&letters.data, log)?"));
     // Code verified in find_prepared before Update writes.
-    let find = engine.find("MarkerCode::Fixed => Ok(layout)").unwrap();
+    let find = engine.find("MarkerCode::Fixed => {").unwrap();
     let update = engine.rfind("pub fn update_boot_files").unwrap();
     assert!(find < update);
     assert!(engine[update..].contains("let layout = find_prepared(snapshot, log, true)?;"));
     // Volume GUID path validation: only plain \\?\Volume{guid}\
-    assert!(valid_volume_access_path(
-        r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\"
-    )
-    .is_some());
+    assert!(
+        valid_volume_access_path(r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\").is_some()
+    );
     for bad in [
         r"C:\",
         r"\\?\Volume{..}\",
@@ -1265,16 +1284,19 @@ fn classify_rejects_extra_tiny_and_overlapping_partitions() {
         part(1, "G", DATA_VOLUME_LABEL, "NTFS", 14_600_000_000),
         part(2, "", BOOT_VOLUME_LABEL, "FAT32", 50 * 1024 * 1024),
         part(3, "H", "EXTRA", "NTFS", 1_000_000_000),
-    ]).is_none());
+    ])
+    .is_none());
     // Boot partition too small to hold the boot files.
     assert!(classify_prepared(&[
         part(1, "G", DATA_VOLUME_LABEL, "NTFS", 14_600_000_000),
         part(2, "", BOOT_VOLUME_LABEL, "FAT32", 1024 * 1024),
-    ]).is_none());
+    ])
+    .is_none());
     // Overlapping offsets.
     let mut a = part(1, "G", DATA_VOLUME_LABEL, "NTFS", 14_600_000_000);
     let mut b = part(2, "", BOOT_VOLUME_LABEL, "FAT32", 50 * 1024 * 1024);
-    a.offset = 1048576; b.offset = 2097152;
+    a.offset = 1048576;
+    b.offset = 2097152;
     assert!(classify_prepared(&[a, b]).is_none());
     // Malformed multi-char drive letter is not a letter.
     let v = json::parse("{\"PartitionNumber\":1,\"DriveLetter\":\"ABC\",\"Label\":\"BOOTRA\",\"FileSystem\":\"NTFS\",\"Size\":14600000000}").unwrap();

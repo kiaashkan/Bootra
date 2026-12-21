@@ -214,9 +214,7 @@ pub fn settings_valid(settings: &Settings, disk_size_bytes: i64) -> SettingsChec
         errors.push("boot menu timeout must be between 0 and 120 seconds".into());
     }
     if settings.partition_style == PartitionStyle::Mbr && disk_size_bytes > 2 * 1024 * GIB {
-        errors.push(
-            "MBR cannot address drives over 2 TB; choose GPT for this drive".into(),
-        );
+        errors.push("MBR cannot address drives over 2 TB; choose GPT for this drive".into());
     }
     if disk_size_bytes < 2 * GIB {
         errors.push(
@@ -383,14 +381,8 @@ pub struct PartitionInfo {
 /// joins the marker name onto it, so it must never be able to
 /// point at an arbitrary directory.
 pub fn valid_volume_access_path(raw: &str) -> Option<String> {
-    let inner = raw
-        .strip_prefix(r"\\?\Volume{")?
-        .strip_suffix(r"}\")?;
-    if inner.len() == 36
-        && inner
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-')
-    {
+    let inner = raw.strip_prefix(r"\\?\Volume{")?.strip_suffix(r"}\")?;
+    if inner.len() == 36 && inner.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         Some(raw.to_string())
     } else {
         None
@@ -414,8 +406,7 @@ impl PartitionInfo {
             file_system: v.str_field("FileSystem"),
             size: v.i64_field("Size"),
             offset: v.i64_field("Offset"),
-            access_path: valid_volume_access_path(&v.str_field("AccessPath"))
-                .unwrap_or_default(),
+            access_path: valid_volume_access_path(&v.str_field("AccessPath")).unwrap_or_default(),
         }
     }
 }
@@ -590,10 +581,7 @@ pub enum BootraProbe {
 
 impl BootraProbe {
     pub fn allows_update(&self) -> bool {
-        matches!(
-            self,
-            BootraProbe::Prepared
-        )
+        matches!(self, BootraProbe::Prepared)
     }
 }
 
@@ -602,10 +590,7 @@ impl BootraProbe {
 /// checked (letterless data partition, or the check itself
 /// failed); with a lettered data partition an unchecked marker
 /// fails closed as Unavailable rather than guessing.
-pub fn classify_probe(
-    partitions: &[PartitionInfo],
-    marker: Option<MarkerCode>,
-) -> BootraProbe {
+pub fn classify_probe(partitions: &[PartitionInfo], marker: Option<MarkerCode>) -> BootraProbe {
     let Some(layout) = classify_prepared(partitions) else {
         return BootraProbe::NotBootra;
     };
@@ -613,9 +598,7 @@ pub fn classify_probe(
         Some(MarkerCode::Fixed) => BootraProbe::Prepared,
         Some(MarkerCode::Missing) => BootraProbe::MarkerMissing,
         Some(MarkerCode::Wrong) => BootraProbe::WrongCode,
-        None if layout.data_letter.is_none() => {
-            BootraProbe::PreparedDataLetterMissing
-        }
+        None if layout.data_letter.is_none() => BootraProbe::PreparedDataLetterMissing,
         None => BootraProbe::Unavailable,
     }
 }
@@ -842,11 +825,19 @@ echo ""
 set found=0
 for isofile in{scan}; do
   if [ -e "$isofile" ]; then
+    # Windows forbids quotes/backslashes in filenames and NTFS
+    # forbids control characters. Keep GRUB shell parsing strict by
+    # rejecting quote/dollar names instead of interpolating them
+    # into menuentry arguments.
+    set unsafe_name=0
+    set safe=""
+    regexp --set=1:safe '^([^"$]*)$' "$isofile"
+    if [ -z "$safe" ] || [ "$safe" != "$isofile" ]; then set unsafe_name=1; fi
     regexp --set=1:plain '^\([^)]*\)(/.*)$' "$isofile"
     # Never list deleted/system files: Windows keeps them in these
     # two top-level folders, and a deleted ISO there is not a
     # copied ISO the user wants to boot.
-    set skip=0
+    set skip="$unsafe_name"
     regexp --set=1:top '^/([^/]*)/' "$plain"
     if [ "$top" = '$RECYCLE.BIN' ]; then set skip=1; fi
     if [ "$top" = "System Volume Information" ]; then set skip=1; fi
