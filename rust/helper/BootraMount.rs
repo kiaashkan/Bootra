@@ -433,6 +433,7 @@ mod imp {
         ptr: *mut T,
         cap: usize,
         len: usize,
+        truncated: bool,
     }
 
     impl<T: Copy> Buf<T> {
@@ -442,7 +443,7 @@ mod imp {
             if ptr.is_null() {
                 unsafe { ExitProcess(5) }
             }
-            Buf { ptr, cap, len: 0 }
+            Buf { ptr, cap, len: 0, truncated: false }
         }
 
         fn as_slice(&self) -> &[T] {
@@ -454,11 +455,18 @@ mod imp {
             if self.len + 1 < self.cap {
                 unsafe { *self.ptr.add(self.len) = value };
                 self.len += 1;
+            } else {
+                self.truncated = true;
             }
         }
 
         fn clear(&mut self) {
             self.len = 0;
+            self.truncated = false;
+        }
+
+        fn is_truncated(&self) -> bool {
+            self.truncated
         }
     }
 
@@ -649,7 +657,7 @@ mod imp {
     }
 
     fn w(text: &str) -> WBuf {
-        let mut buf = WBuf::with_cap(1024);
+        let mut buf = WBuf::with_cap(32768);
         buf.push_str(text);
         buf
     }
@@ -661,7 +669,7 @@ mod imp {
     /// Joins a base path ("E:\\" or "E:\\dir") with a relative
     /// component that may itself contain backslashes.
     fn path_join(base: &WBuf, rel: &str) -> WBuf {
-        let mut out = WBuf::with_cap(1024);
+        let mut out = WBuf::with_cap(32768);
         out.push_buf(base);
         let needs_sep =
             !out.is_empty() && out.as_slice()[out.len - 1] != '\\' as u16 && !rel.starts_with('\\');
@@ -673,7 +681,7 @@ mod imp {
     }
 
     fn root_path(letter: u8) -> WBuf {
-        let mut out = WBuf::with_cap(1024);
+        let mut out = WBuf::with_cap(32768);
         out.push_u16(letter as u16);
         out.push_str(":\\");
         out
@@ -880,7 +888,7 @@ mod imp {
 
     fn system32() -> WBuf {
         let name = w("SYSTEMROOT");
-        let mut root = WBuf::with_cap(1024);
+        let mut root = WBuf::with_cap(32768);
         let len = unsafe { GetEnvironmentVariableW(name.as_ptr(), root.ptr, root.cap as u32) };
         if len == 0 || len as usize >= root.cap {
             root.clear();
@@ -893,7 +901,7 @@ mod imp {
     }
 
     fn exe_dir() -> Option<WBuf> {
-        let mut path = WBuf::with_cap(1024);
+        let mut path = WBuf::with_cap(32768);
         let len = unsafe { GetModuleFileNameW(core::ptr::null_mut(), path.ptr, path.cap as u32) };
         if len == 0 || len as usize >= path.cap {
             return None;
@@ -1873,7 +1881,7 @@ mod imp {
                 return;
             }
         }
-        let mut name = WBuf::with_cap(1024);
+        let mut name = WBuf::with_cap(32768);
         let find = unsafe { FindFirstVolumeW(name.ptr, name.cap as u32) };
         if find.is_null() || find as isize == INVALID_HANDLE {
             return;
@@ -2056,7 +2064,7 @@ mod imp {
     }
 
     fn join_wide(base: &WBuf, rel: &WBuf) -> WBuf {
-        let mut out = WBuf::with_cap(1024);
+        let mut out = WBuf::with_cap(32768);
         out.push_buf(base);
         if !out.is_empty() && out.as_slice()[out.len - 1] != '\\' as u16 {
             out.push_str("\\");
@@ -2234,7 +2242,7 @@ mod imp {
         let mut count = 0usize;
         let mut first: Option<WBuf> = None;
         let mut listing = msg_buf();
-        let rel_dir = WBuf::with_cap(1024);
+        let rel_dir = WBuf::with_cap(32768);
         scan_isos_dir(data, &rel_dir, 0, &mut count, &mut first, &mut listing);
         (count, first, listing)
     }
@@ -2248,7 +2256,7 @@ mod imp {
         listing: &mut WBuf,
     ) {
         // ISO files in this folder.
-        let mut pattern = WBuf::with_cap(1024);
+        let mut pattern = WBuf::with_cap(32768);
         pattern.push_buf(data);
         pattern.push_buf(rel_dir);
         pattern.push_str("*.iso");
@@ -2262,7 +2270,7 @@ mod imp {
                         nlen += 1;
                     }
                     *count += 1;
-                    let mut rel = WBuf::with_cap(1024);
+                    let mut rel = WBuf::with_cap(32768);
                     rel.push_buf(rel_dir);
                     rel.push_wide(&data_w.file_name[..nlen]);
                     if first.is_none() {
@@ -2284,7 +2292,7 @@ mod imp {
         }
         // Subfolders, recursively. Reparse points (junctions) are
         // not followed, so the walk cannot loop.
-        let mut pattern = WBuf::with_cap(1024);
+        let mut pattern = WBuf::with_cap(32768);
         pattern.push_buf(data);
         pattern.push_buf(rel_dir);
         pattern.push_str("*");
@@ -2306,7 +2314,7 @@ mod imp {
                     || wide_eq_ascii_ignore_case(name, "$RECYCLE.BIN")
                     || wide_eq_ascii_ignore_case(name, "System Volume Information");
                 if !skip {
-                    let mut sub = WBuf::with_cap(1024);
+                    let mut sub = WBuf::with_cap(32768);
                     sub.push_buf(rel_dir);
                     sub.push_wide(name);
                     sub.push_str("\\");
@@ -2382,7 +2390,7 @@ mod imp {
                 boot.as_ref()
                     .and_then(|b| read_file(&path_join(b, "boot\\grub\\grubenv")))
             });
-        let mut iso_rel = WBuf::with_cap(1024);
+        let mut iso_rel = WBuf::with_cap(32768);
         let mut found = false;
         if let Some(grubenv) = &env_bytes {
             for_each_line(grubenv.as_slice(), |line| {
@@ -2428,7 +2436,7 @@ mod imp {
             }
         }
         let iso_rel_trimmed = {
-            let mut rel = WBuf::with_cap(1024);
+            let mut rel = WBuf::with_cap(32768);
             let units = iso_rel.as_slice();
             let start = if units.first() == Some(&('\\' as u16)) {
                 1
@@ -2439,6 +2447,11 @@ mod imp {
             rel
         };
         let mut iso_full = join_wide(&data, &iso_rel_trimmed);
+        if iso_rel.is_truncated() || iso_rel_trimmed.is_truncated() || iso_full.is_truncated() {
+            let mut message = msg_buf();
+            message.push_str("Stage: read selected ISO.\r\nSelected ISO path is too long.");
+            return Err(message);
+        }
         if !file_exists(&iso_full) {
             // The first data-partition match does not hold the
             // selected ISO (e.g. several Bootra drives attached);
@@ -2645,7 +2658,7 @@ mod imp {
             match prepare_setup(first_run, &mut mounted_letter) {
                 Ok((setup, unattend)) => loop {
                     let unattend_arg = unattend.as_ref().map(|path| {
-                        let mut arg = WBuf::with_cap(1024);
+                        let mut arg = WBuf::with_cap(32768);
                         arg.push_str("/unattend:");
                         arg.push_buf(path);
                         arg
@@ -2716,7 +2729,7 @@ mod imp {
             arg1_len += 1;
         }
         let arg1_units = unsafe { core::slice::from_raw_parts(arg1_ptr, arg1_len) };
-        let mut arg1 = WBuf::with_cap(1024);
+        let mut arg1 = WBuf::with_cap(32768);
         arg1.push_wide(arg1_units);
         unsafe { LocalFree(argv as Handle) };
 
