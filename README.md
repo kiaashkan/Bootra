@@ -164,6 +164,8 @@ your own ISO at boot time.
 
 ## Status
 
+- v0.7.5: security review fixes.
+
 v0.7.4. Proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legacy mode (Lenovo G580). Secure Boot must be off. Test on a spare flash drive first. Full matrix: COMPATIBILITY.md.
 
 ---
