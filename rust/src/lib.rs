@@ -12,7 +12,7 @@ pub mod json;
 pub mod sha256;
 
 pub const APP_NAME: &str = "Bootra";
-pub const APP_VERSION: &str = "0.7.4";
+pub const APP_VERSION: &str = "0.7.5";
 /// Internal label of the hidden FAT32 boot partition (SECOND on disk
 /// since v0.6.1, no drive letter after prepare, so Explorer shows one
 /// drive only). Data is first: Windows 7 mounts only the first
@@ -842,11 +842,17 @@ echo ""
 set found=0
 for isofile in{scan}; do
   if [ -e "$isofile" ]; then
+    # Reject names GRUB cannot quote safely (quote, $, backslash,
+    # control chars) instead of interpolating them into menuentry.
+    set unsafe_name=0
+    set safe=""
+    regexp --set=1:safe '^([^"$\\]*)$' "$isofile"
+    if [ -z "$safe" ] || [ "$safe" != "$isofile" ]; then set unsafe_name=1; fi
     regexp --set=1:plain '^\([^)]*\)(/.*)$' "$isofile"
     # Never list deleted/system files: Windows keeps them in these
     # two top-level folders, and a deleted ISO there is not a
     # copied ISO the user wants to boot.
-    set skip=0
+    set skip="$unsafe_name"
     regexp --set=1:top '^/([^/]*)/' "$plain"
     if [ "$top" = '$RECYCLE.BIN' ]; then set skip=1; fi
     if [ "$top" = "System Volume Information" ]; then set skip=1; fi

@@ -1635,6 +1635,32 @@ switch ($Mode) {
                 current.partition_style
             ));
         }
+        // Re-read layout immediately before raw writes; a concurrent
+        // repartition must abort, not land core.img inside a volume.
+        let read_layout = || -> Result<Vec<(i64, i64, i64)>, String> {
+            let out = ps_helper_for_disk(
+                snapshot,
+                "Partitions",
+                &[("BOOTRA_DISK_NUMBER", snapshot.number.to_string())],
+                "Re-read partitions before Legacy boot write",
+                log,
+            )?;
+            let mut layout: Vec<(i64, i64, i64)> = json_array(&out, "partition layout")?
+                .iter()
+                .map(PartitionInfo::from_json)
+                .map(|p| (p.partition_number, p.offset, p.size))
+                .collect();
+            layout.sort();
+            let first = layout.iter().map(|x| x.1).min();
+            if layout.len() != 2
+                || layout.iter().any(|x| x.1 <= 0 || x.2 <= 0)
+                || first != Some(first_partition_offset_bytes as i64)
+            {
+                return Err("Legacy boot write stopped: partition layout or first-partition offset changed. Nothing was written; run the operation again.".into());
+            }
+            Ok(layout)
+        };
+        let expected_layout = read_layout()?;
         log_line(log, "Writing Legacy (BIOS) boot code...");
         let drive = raw::open_physical_drive(snapshot.number)
             .map_err(|e| format!("Legacy boot write: {e}"))?;
@@ -1645,10 +1671,16 @@ switch ($Mode) {
                     .into(),
             );
         }
+        if read_layout()? != expected_layout {
+            return Err("Legacy boot write stopped: partition layout changed. Nothing was written; run the operation again.".into());
+        }
         let sector0 = raw::read_sectors(&drive, 0, 1)
             .map_err(|e| format!("Legacy boot write, reading sector 0: {e}"))?;
         let core_lba = settings.partition_style.core_lba();
         let core = patch_core_img(GRUB_CORE_IMG, core_lba);
+        if read_layout()? != expected_layout {
+            return Err("Legacy boot write stopped: partition layout changed. Nothing was written; run the operation again.".into());
+        }
         raw::write_sectors(&drive, core_lba, &core)
             .map_err(|e| format!("Legacy boot write, core image at sector {core_lba}: {e}"))?;
         let boot = patch_boot_img(GRUB_BOOT_IMG, &sector0, core_lba);
@@ -1733,6 +1765,32 @@ switch ($Mode) {
         }
     }
 
+    fn boot_config_fingerprint_ok(partitions: &[PartitionInfo], layout: &PreparedLayout) -> bool {
+        let root = if let Some(letter) = &layout.boot_letter {
+            PathBuf::from(format!("{letter}:\\"))
+        } else if let Some(p) = partitions
+            .iter()
+            .find(|p| p.partition_number == layout.boot_partition)
+        {
+            if p.access_path.is_empty() {
+                return false;
+            }
+            PathBuf::from(&p.access_path)
+        } else {
+            return false;
+        };
+        use std::io::Read as _;
+        let Ok(file) = std::fs::File::open(root.join("bootra\\grub.cfg")) else {
+            return false;
+        };
+        let mut buf = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 64 * 1024 {
+            return false;
+        }
+        let config = String::from_utf8_lossy(&buf);
+        config.starts_with("# Bootra ") && config.contains(DATA_MARKER) && config.contains("set found=0")
+    }
+
     fn find_prepared_inner(
         snapshot: &DiskSnapshot,
         log: Log,
@@ -1777,7 +1835,10 @@ switch ($Mode) {
             return Err(FindPreparedError::DataLetterMissing);
         };
         match read_marker_code(&marker_path) {
-            MarkerCode::Fixed => Ok(layout),
+            // Marker alone never authorizes Update: also require the
+            // Bootra boot-config fingerprint on the boot partition.
+            MarkerCode::Fixed if boot_config_fingerprint_ok(&partitions, &layout) => Ok(layout),
+            MarkerCode::Fixed => Err(FindPreparedError::WrongCode),
             MarkerCode::Missing => Err(FindPreparedError::MarkerMissing),
             MarkerCode::Wrong => Err(FindPreparedError::WrongCode),
         }
@@ -2195,7 +2256,30 @@ switch ($Mode) {
         // Legacy: remove BOTH letters, write raw, restore only data.
         // Our own working directory must not sit on either volume.
         let saved_cwd = std::env::current_dir().ok();
-        if std::env::set_current_dir(std::env::temp_dir()).is_err() {
+        // Never env temp_dir: TEMP/TMP may point at the target USB.
+        // Use the Windows directory, verified off the selected disk.
+        let safe_cwd = raw::system_directory()
+            .and_then(|d| d.parent().map(|p| p.to_path_buf()))
+            .filter(|d| {
+                let letter = d.to_string_lossy().chars().next().unwrap_or(' ');
+                letter.is_ascii_alphabetic()
+                    && ps_helper(
+                        "LetterDisk",
+                        &[("BOOTRA_LETTER", letter.to_string())],
+                        "Verify safe working directory is outside the selected disk",
+                        log,
+                    )
+                    .map(|out| {
+                        out.trim().split(',').next().unwrap_or("").trim().parse::<i64>().ok()
+                            != Some(snapshot.number)
+                    })
+                    .unwrap_or(false)
+            });
+        if safe_cwd
+            .as_ref()
+            .map(|d| std::env::set_current_dir(d).is_err())
+            .unwrap_or(true)
+        {
             return Err(
                 "Boot files were updated, but the Legacy boot code was not rewritten (could not move the working directory off the USB drive). Your ISO files were not touched."
                     .into(),
