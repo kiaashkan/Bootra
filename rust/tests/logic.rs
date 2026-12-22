@@ -146,7 +146,7 @@ fn defaults_are_safe() {
     assert_eq!(s.timeout_sec, 10);
     assert_eq!(s.partition_style, PartitionStyle::Mbr);
     assert_eq!(s.boot_mode, BootMode::Both);
-    assert_eq!(APP_VERSION, "0.7.4");
+    assert_eq!(APP_VERSION, "0.7.5");
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn grub_config_scans_isos_and_boots_wimboot() {
       "($datadev)/*/*/*/*/*.iso", "($datadev)/*/*/*/*/*/*.iso",
       "($datadev)/*/*/*/*/*/*.IsO",
       "'$RECYCLE.BIN'", "System Volume Information",
-      "set where=", "[$plain]"] {
+      "set where=", "[$plain]", "set unsafe_name=0"] {
       assert!(cfg.contains(needle), "missing {needle}");
     }
     assert!(!cfg.contains("($datadev)/*/*/*/*/*/*/*.iso"));
@@ -1212,8 +1212,10 @@ fn fixed_code_gate_no_legacy_migration() {
     let good = format!("Bootra 0.6.6 copy-ISO drive.\r\nBootra code: {BOOTRA_FIXED_CODE}\r\n");
     assert_eq!(classify_marker_content(&good), MarkerCode::Fixed);
     // Wrong code, altered code, code as substring only: wrong.
+    // The plain wrong-code case must differ from the real constant.
+    assert_ne!("BOOTRA-CODE-0000", BOOTRA_FIXED_CODE);
     for bad in [
-        "Bootra code: BOOTRA-CODE-REPLACE-WITH-YOUR-OWN\r\n".to_string(),
+        "Bootra code: BOOTRA-CODE-0000\r\n".to_string(),
         format!("Bootra code: {BOOTRA_FIXED_CODE}X\r\n"),
         format!("x{BOOTRA_FIXED_CODE}\r\n"),
         format!("Bootra code:{BOOTRA_FIXED_CODE}\r\n"),
@@ -1235,7 +1237,7 @@ fn fixed_code_gate_no_legacy_migration() {
     assert!(engine.contains("fn write_marker_file"));
     assert!(engine.contains("write_marker_file(&letters.data, log)?"));
     // Code verified in find_prepared before Update writes.
-    let find = engine.find("MarkerCode::Fixed => Ok(layout)").unwrap();
+    let find = engine.find("boot_config_fingerprint_ok").unwrap();
     let update = engine.rfind("pub fn update_boot_files").unwrap();
     assert!(find < update);
     assert!(engine[update..].contains("let layout = find_prepared(snapshot, log, true)?;"));
