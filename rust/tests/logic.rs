@@ -146,7 +146,7 @@ fn defaults_are_safe() {
     assert_eq!(s.timeout_sec, 10);
     assert_eq!(s.partition_style, PartitionStyle::Mbr);
     assert_eq!(s.boot_mode, BootMode::Both);
-    assert_eq!(APP_VERSION, "0.7.5");
+    assert_eq!(APP_VERSION, "0.7.7");
 }
 
 #[test]
@@ -1281,4 +1281,170 @@ fn classify_rejects_extra_tiny_and_overlapping_partitions() {
     // Malformed multi-char drive letter is not a letter.
     let v = json::parse("{\"PartitionNumber\":1,\"DriveLetter\":\"ABC\",\"Label\":\"BOOTRA\",\"FileSystem\":\"NTFS\",\"Size\":14600000000}").unwrap();
     assert_eq!(PartitionInfo::from_json(&v).drive_letter, "");
+}
+
+#[test]
+fn elevated_children_get_clean_system_environment() {
+    // v0.7.6 (audit High): elevated powershell.exe must not
+    // inherit PSModulePath/PATH/TEMP from the launching
+    // environment. child_env is a fixed allowlist derived only
+    // from the real system directory.
+    let env = child_env(r"C:\Windows\System32");
+    let get = |k: &str| {
+        env.iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get("SystemRoot"), Some(r"C:\Windows"));
+    assert_eq!(get("SystemDrive"), Some("C:"));
+    assert_eq!(
+        get("PSModulePath"),
+        Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules")
+    );
+    assert_eq!(
+        get("PATH"),
+        Some(r"C:\Windows\System32;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0")
+    );
+    assert_eq!(get("TEMP"), Some(r"C:\Windows\Temp"));
+    assert_eq!(get("TMP"), Some(r"C:\Windows\Temp"));
+    // Nothing user-controlled can appear: every value is under
+    // the system directory / Windows root.
+    for (key, value) in &env {
+        assert!(
+            value.starts_with(r"C:\Windows") || value == "C:" || value == "Windows_NT"
+                || value.starts_with(".COM"),
+            "{key}={value} escapes the system directory"
+        );
+    }
+    // Trailing slash and a non-C: system drive still derive right.
+    let env = child_env(r"D:\WinNT\System32\");
+    assert!(env.iter().any(|(k, v)| k == "SystemRoot" && v == r"D:\WinNT"));
+    assert!(env.iter().any(|(k, v)| k == "SystemDrive" && v == "D:"));
+
+    // Engine wiring: env cleared in the one spawn helper, the
+    // helper script no longer goes to temp_dir() (inherited
+    // TEMP), and every PowerShell cmdlet is module-qualified.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let engine = std::fs::read_to_string(root.join("src/engine.rs")).unwrap();
+    assert!(engine.contains("cmd.env_clear()"));
+    assert!(engine.contains("child_env(&sysdir.to_string_lossy())"));
+    assert!(!engine.contains("std::env::temp_dir()"));
+    for qualified in [
+        r"Storage\Get-Disk",
+        r"Storage\Clear-Disk",
+        r"Storage\Format-Volume",
+        r"Microsoft.PowerShell.Utility\ConvertTo-Json",
+    ] {
+        assert!(engine.contains(qualified), "missing {qualified}");
+    }
+    for bare in [" Get-Disk ", " Get-Disk -", " Clear-Disk ", " Format-Volume ", " ConvertTo-Json"] {
+        assert!(!engine.contains(bare), "unqualified cmdlet {bare:?} returned");
+    }
+}
+
+#[test]
+fn grub_probes_boot_disk_first_and_imdisk_is_embedded_only() {
+    // v0.7.6 (audit High): hd0-first probing let a planted
+    // marker+config on the internal disk hijack the boot when
+    // the USB drive was hd1. The probe derives the boot disk
+    // from cmdpath/root/prefix/cmddevice and tries it first.
+    let probe = grub_bootdev_probe();
+    for needle in [
+        r#"for src in "$cmdpath" "$root" "$prefix" "$cmddevice""#,
+        "set bootdisk=",
+        "for pass in 1 2",
+        r#"if [ "$devdisk" != "$bootdisk" ]"#,
+    ] {
+        assert!(probe.contains(needle), "probe missing {needle}");
+    }
+    let cfg = grub_cfg_content(&Settings::default());
+    // Top level + both menuentry re-derivations use the probe.
+    assert_eq!(cfg.matches("set bootdisk=").count(), 3);
+    assert_eq!(cfg.matches("for pass in 1 2").count(), 3);
+    // embed.cfg carries the identical probe (it is baked into
+    // the GRUB images, so drift would reopen the hijack).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let embed = std::fs::read_to_string(root.join("../grub/embed.cfg")).unwrap();
+    assert!(embed.contains(&probe), "embed.cfg probe drifted from lib.rs");
+    assert!(embed.contains("configfile ($bootdev)/bootra/grub.cfg"));
+
+    // ImDisk: helper installs only its embedded copies (no
+    // CopyFileW from the USB at all), and the engine no longer
+    // writes driver files to either USB partition.
+    let helper = std::fs::read_to_string(root.join("helper/BootraMount.rs")).unwrap();
+    assert!(!helper.contains("CopyFileW"), "helper must not copy driver files from USB");
+    assert!(helper.contains("fn mount_iso_imdisk(iso: &WBuf)"));
+    let engine = std::fs::read_to_string(root.join("src/engine.rs")).unwrap();
+    assert!(!engine.contains("IMDISK_SYS_64"), "engine must not embed/write imdisk files");
+    assert!(engine.contains("embedded in helper since v0.7.6"));
+    // Data-partition mirror folders are ACL-locked.
+    assert!(engine.contains("lock_data_folder(&path, log)"));
+    let args = icacls_lock_args(r"E:\bootra");
+    assert_eq!(args[0], r"E:\bootra");
+    assert!(args.iter().any(|a| a == "/inheritance:r"));
+    assert!(args.iter().any(|a| a == "*S-1-5-32-544:(OI)(CI)F"));
+    assert!(args.iter().any(|a| a == "*S-1-5-32-545:(OI)(CI)RX"));
+    assert!(!args.iter().any(|a| a.contains("Everyone") || a.ends_with(":F") && a.contains("545")));
+}
+
+#[test]
+fn v077_audit_high_fixes() {
+    // Non-security audit (2026-12-23), Bootra High findings 1, 2,
+    // 5 and 6 (3 is the deliberate public-source placeholder for
+    // the fixed code; 4, stale helper binaries, is covered by
+    // rebuilding the helpers - see build-helper.py).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let gui = std::fs::read_to_string(root.join("src/gui.rs")).unwrap();
+    let engine = std::fs::read_to_string(root.join("src/engine.rs")).unwrap();
+    let helper = std::fs::read_to_string(root.join("helper/BootraMount.rs")).unwrap();
+    let readme = std::fs::read_to_string(root.join("../README.md")).unwrap();
+
+    // 1. Windows 10 1607+ DPI functions must not be statically
+    // imported (Bootra.exe would not load on 8.1 / early 10);
+    // they are resolved with GetProcAddress + pre-1607 fallbacks,
+    // and the host minimum is stated in the README.
+    for name in ["GetDpiForSystem", "GetDpiForWindow", "AdjustWindowRectExForDpi"] {
+        assert!(
+            !gui.contains(&format!("\n    fn {name}")),
+            "{name} is statically imported again"
+        );
+        assert!(gui.contains(&format!("user32_proc(b\"{name}")), "{name} not resolved dynamically");
+    }
+    assert!(gui.contains("GetProcAddress(module, name.as_ptr())"));
+    assert!(gui.contains("GetDeviceCaps(dc, 88)"), "system-DPI fallback missing");
+    assert!(gui.contains("AdjustWindowRectEx(rect, style, menu, ex_style)"));
+    assert!(readme.contains("Host requirement: Windows 8.1 or later"));
+
+    // 2. notify_parent must post, not send: a synchronous
+    // WM_COMMAND re-enters the control while its &mut state is
+    // live in the caller (aliasing UB).
+    let start = gui.find("fn notify_parent").unwrap();
+    let end = gui[start..].find("fn state_of").unwrap() + start;
+    let notify = &gui[start..end];
+    assert!(notify.contains("PostMessageW("), "notify_parent must post");
+    assert!(!notify.contains("SendMessageW("), "notify_parent must not send");
+
+    // 5. The xHCI driver is staged into the installed Windows
+    // only when drvload actually loaded it; the result must
+    // never be discarded again (the incomplete 32-bit package
+    // references xhcihlpr.sys, which is not bundled).
+    assert!(!helper.contains("let _ = load_xhci_driver()"));
+    assert!(helper.contains("*xhci_loaded = load_xhci_driver()"));
+    assert!(helper.contains("if *xhci_loaded {\n                unattend = write_driver_unattend();"));
+
+    // 6. A failed working-directory move in Update's Legacy
+    // rewrite hides the boot partition again instead of leaking
+    // its temporary drive letter.
+    let start = engine.find("if safe_cwd").unwrap();
+    let end = engine[start..].find("let data_removed").unwrap() + start;
+    let block = &engine[start..end];
+    assert!(
+        block.matches("hide_boot_partition(snapshot, layout.boot_partition, log)").count() >= 2,
+        "safe_cwd / remove-letter failure paths must hide the boot partition"
+    );
+
+    // Performance (High/Medium): verification compares bytes
+    // directly instead of hashing both sides.
+    assert!(engine.contains("if actual != expected {"));
+    assert!(!engine.contains("sha256(&expected)"));
 }
