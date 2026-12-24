@@ -15,8 +15,8 @@
 //! a bounded time while USB volumes enumerate, and assigns a
 //! letter to a letterless volume where possible. The ImDisk
 //! files for this architecture are also embedded in this binary,
-//! so the Windows 7 mount fallback does not depend on reading
-//! them from the boot partition. When
+//! so the Windows 7 mount fallback installs only those embedded
+//! copies, never files from the writable USB (v0.7.6). When
 //! Setup closes, a dialog asks whether to restart or shut down
 //! (or start Setup again). Errors are shown in a dialog, never in
 //! a console, followed by the same restart/shut-down choice.
@@ -123,7 +123,6 @@ mod imp {
             overlapped: *mut c_void,
         ) -> i32;
         fn GetFileAttributesW(name: *const u16) -> u32;
-        fn CopyFileW(existing: *const u16, new: *const u16, fail_if_exists: i32) -> i32;
         fn CreateProcessW(
             application: *const u16,
             command_line: *mut u16,
@@ -1727,71 +1726,41 @@ mod imp {
 
     /// ImDisk fallback for Windows 7 PE (no native ISO mount).
     /// Everything runs hidden; failures become a dialog message.
-    /// Each ImDisk file is copied from the boot partition when it
-    /// is reachable, otherwise written from the copy embedded in
-    /// this helper. Copy/service errors are reported, not
-    /// swallowed: a file that can neither be copied, extracted,
-    /// nor found already in place is fatal at once, while a step
-    /// that fails because ImDisk is already installed (e.g. on a
-    /// retry) is recorded and included in the error dialog if
-    /// mounting then fails.
-    fn mount_iso_imdisk(
-        boot: Option<&WBuf>,
-        iso: &WBuf,
-        arch: &str,
-    ) -> Result<char, WBuf> {
+    /// Each ImDisk file is written ONLY from the copy embedded in
+    /// this helper (v0.7.6): the kernel driver must never be
+    /// copied from the writable USB partitions, where a planted
+    /// imdisk.sys would load into the WinPE kernel. Extract
+    /// errors are reported, not swallowed: a file that can
+    /// neither be extracted nor found already in place is fatal
+    /// at once, while a step that fails because ImDisk is
+    /// already installed (e.g. on a retry) is recorded and
+    /// included in the error dialog if mounting then fails.
+    fn mount_iso_imdisk(iso: &WBuf) -> Result<char, WBuf> {
         let sys32 = system32();
         let mut notes = msg_buf();
-        let mut source_name = WBuf::with_cap(256);
         for (label, dest_rel, embedded) in [
             ("driver (imdisk.sys)", "drivers\\imdisk.sys", IMDISK_SYS),
             ("control panel file (imdisk.cpl)", "imdisk.cpl", IMDISK_CPL),
             ("program (imdisk.exe)", "imdisk.exe", IMDISK_EXE),
         ] {
             let dest = path_join(&sys32, dest_rel);
-            // Source files on the boot partition are named
-            // imdisk64.sys / imdisk32.cpl / imdisk64.exe etc.
-            let mut copy_error: Option<u32> = None;
-            if let Some(boot) = boot {
-                source_name.clear();
-                source_name.push_str("imdisk");
-                source_name.push_str(arch);
-                source_name.push_str(match dest_rel {
-                    "drivers\\imdisk.sys" => ".sys",
-                    "imdisk.cpl" => ".cpl",
-                    _ => ".exe",
-                });
-                let source = join_wide(&path_join(boot, "bootra"), &source_name);
-                if unsafe { CopyFileW(source.as_ptr(), dest.as_ptr(), 0) } == 0 {
-                    copy_error = Some(unsafe { GetLastError() });
-                }
-            }
-            if boot.is_none() || copy_error.is_some() {
-                // Boot partition unreachable or copy failed: extract
-                // the embedded copy instead.
-                if let Err(code) = write_file_bytes(&dest, embedded) {
-                    if file_exists(&dest) {
-                        let mut note = msg_buf();
-                        note.push_str("Could not install the ImDisk ");
-                        note.push_str(label);
-                        note.push_str(" (error ");
-                        note.push_u32(code);
-                        note.push_str("); using the copy already in System32.");
-                        add_note(&mut notes, &note);
-                    } else {
-                        let mut message = msg_buf();
-                        message.push_str("Stage: install ImDisk.\r\n");
-                        message.push_str("Could not install the ImDisk ");
-                        message.push_str(label);
-                        message.push_str(": error ");
-                        message.push_u32(code);
-                        if let Some(copy_code) = copy_error {
-                            message.push_str(" (copy from boot partition: error ");
-                            message.push_u32(copy_code);
-                            message.push_str(")");
-                        }
-                        return Err(with_setup_notes(message, &notes));
-                    }
+            if let Err(code) = write_file_bytes(&dest, embedded) {
+                if file_exists(&dest) {
+                    let mut note = msg_buf();
+                    note.push_str("Could not install the ImDisk ");
+                    note.push_str(label);
+                    note.push_str(" (error ");
+                    note.push_u32(code);
+                    note.push_str("); using the copy already in System32.");
+                    add_note(&mut notes, &note);
+                } else {
+                    let mut message = msg_buf();
+                    message.push_str("Stage: install ImDisk.\r\n");
+                    message.push_str("Could not install the ImDisk ");
+                    message.push_str(label);
+                    message.push_str(": error ");
+                    message.push_u32(code);
+                    return Err(with_setup_notes(message, &notes));
                 }
             }
         }
@@ -2331,10 +2300,12 @@ mod imp {
     /// Prepares everything and returns the Setup program to run.
     /// `mounted_letter` remembers a successful ISO mount across
     /// "Try again" retries so the same ISO is not mounted again
-    /// on another letter each time.
+    /// on another letter each time; `xhci_loaded` likewise
+    /// remembers a successful xHCI drvload.
     fn prepare_setup(
         first_run: bool,
         mounted_letter: &mut Option<char>,
+        xhci_loaded: &mut bool,
     ) -> Result<(WBuf, Option<WBuf>), WBuf> {
         if first_run {
             let wpeinit = path_join(&system32(), "wpeinit.exe");
@@ -2348,11 +2319,22 @@ mod imp {
         // skips all of this.
         let mut unattend: Option<WBuf> = None;
         if old_pe_without_xhci() {
-            // Stage the driver into the installed Windows even if
-            // drvload reports already-loaded on a retry; otherwise
-            // "Try again" would lose USB 3.0 after Setup reboots.
-            let _ = load_xhci_driver();
-            unattend = write_driver_unattend();
+            // Only stage the driver into the installed Windows
+            // when drvload actually loaded it here (v0.7.7).
+            // Before, the result was discarded and the unattend
+            // was written unconditionally, so a failed load -
+            // e.g. the 32-bit package, whose INF also references
+            // xhcihlpr.sys, which is not bundled - staged a
+            // broken driver package into the installed system.
+            // `xhci_loaded` remembers a success across "Try
+            // again" retries (drvload may then report
+            // already-loaded), so staging is not lost on retry.
+            if !*xhci_loaded {
+                *xhci_loaded = load_xhci_driver();
+            }
+            if *xhci_loaded {
+                unattend = write_driver_unattend();
+            }
         }
         // Only the DATA partition is required. The boot partition
         // is second on disk (v0.6.1 layout) and Windows 7 mounts
@@ -2479,7 +2461,7 @@ mod imp {
             return Err(message);
         }
 
-        let (arch, arch_dir) = arch();
+        let (_arch, arch_dir) = arch();
         if win11_bypass_enabled() {
             apply_win11_bypass();
         }
@@ -2527,7 +2509,7 @@ mod imp {
                         .push_str("\r\n\r\nDetachVirtualDisk of the native mount also failed: ");
                     detach_note.push_u32(rc);
                 }
-                match mount_iso_imdisk(boot.as_ref(), &iso_full, arch) {
+                match mount_iso_imdisk(&iso_full) {
                     Ok(letter) => letter,
                     Err(e) => {
                         let mut message = msg_buf();
@@ -2541,7 +2523,7 @@ mod imp {
                     }
                 }
             }
-            Err(_) => match mount_iso_imdisk(boot.as_ref(), &iso_full, arch) {
+            Err(_) => match mount_iso_imdisk(&iso_full) {
                 Ok(letter) => letter,
                 Err(e) => {
                     let mut message = msg_buf();
@@ -2654,8 +2636,11 @@ mod imp {
         // Survives "Try again" so a mounted ISO is reused, not
         // remounted on a new letter each retry.
         let mut mounted_letter: Option<char> = None;
+        // Survives "Try again" so a loaded xHCI driver is still
+        // staged into the installed Windows on a retry.
+        let mut xhci_loaded = false;
         loop {
-            match prepare_setup(first_run, &mut mounted_letter) {
+            match prepare_setup(first_run, &mut mounted_letter, &mut xhci_loaded) {
                 Ok((setup, unattend)) => loop {
                     let unattend_arg = unattend.as_ref().map(|path| {
                         let mut arg = WBuf::with_cap(32768);
