@@ -64,6 +64,23 @@ mod imp {
         let mut cmd = Command::new(program);
         cmd.stdin(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
+        // Bootra is elevated, so children never inherit its
+        // environment (v0.7.6): a crafted PSModulePath/PATH/TEMP
+        // in the launching environment must not steer the
+        // elevated powershell.exe/bcdedit.exe/icacls.exe. Clear
+        // everything, then apply the fixed allowlist derived
+        // from the real system directory, and run from there so
+        // the working directory cannot plant DLLs either. If the
+        // system directory cannot be determined the child still
+        // gets an empty environment (callers that need a system
+        // tool already fail closed before spawning).
+        cmd.env_clear();
+        if let Some(sysdir) = raw::system_directory() {
+            for (key, value) in child_env(&sysdir.to_string_lossy()) {
+                cmd.env(key, value);
+            }
+            cmd.current_dir(&sysdir);
+        }
         cmd
     }
 
@@ -78,13 +95,9 @@ mod imp {
     const WIMBOOT_I386: &[u8] = include_bytes!("../assets/wimboot.i386");
     const MOUNT_64: &[u8] = include_bytes!("../assets/BootraMount64.exe");
     const MOUNT_32: &[u8] = include_bytes!("../assets/BootraMount32.exe");
-    const IMDISK_SYS_64: &[u8] = include_bytes!("../assets/imdisk64.sys");
-    const IMDISK_SYS_32: &[u8] = include_bytes!("../assets/imdisk32.sys");
-    const IMDISK_EXE_64: &[u8] = include_bytes!("../assets/imdisk64.exe");
-    const IMDISK_EXE_32: &[u8] = include_bytes!("../assets/imdisk32.exe");
-    // imdisk.exe imports imdisk.cpl; without it the fallback cannot start.
-    const IMDISK_CPL_64: &[u8] = include_bytes!("../assets/imdisk64.cpl");
-    const IMDISK_CPL_32: &[u8] = include_bytes!("../assets/imdisk32.cpl");
+    // No ImDisk files here (v0.7.6): the WinPE helper embeds its
+    // own copies and installs only those, so no kernel driver is
+    // ever copied from the writable USB partitions.
     // Same logo icon as the exe/window icon; written to the data
     // partition root so Explorer shows it as the drive icon.
     const BOOTRA_ICO: &[u8] = include_bytes!("../assets/bootra.ico");
@@ -107,11 +120,14 @@ mod imp {
     const PS_HELPER: &str = r#"
 param([Parameter(Mandatory)][string]$Mode)
 $ErrorActionPreference = 'Stop'
+# Every cmdlet below is module-qualified (Storage\..., Utility\...)
+# and the parent passes a fixed system-only PSModulePath, so a
+# planted module can never shadow a disk cmdlet (v0.7.6).
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 function Get-SafeUsbDisk {
     param([int]$DiskNumber)
-    $d = Get-Disk -Number $DiskNumber
+    $d = Storage\Get-Disk -Number $DiskNumber
     if ($d.BusType -ne 'USB' -or $d.IsBoot -or $d.IsSystem) {
         throw "Refusing to touch a non-USB or system disk"
     }
@@ -139,14 +155,14 @@ function Get-SafeUsbDisk {
 }
 switch ($Mode) {
     'ListDisks' {
-        $disks = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' } |
-            Select-Object Number, UniqueId, SerialNumber, Size, BusType, FriendlyName, IsBoot, IsSystem, PartitionStyle)
-        ConvertTo-Json -InputObject @($disks) -Depth 3
+        $disks = @(Storage\Get-Disk | Microsoft.PowerShell.Utility\Where-Object { $_.BusType -eq 'USB' } |
+            Microsoft.PowerShell.Utility\Select-Object Number, UniqueId, SerialNumber, Size, BusType, FriendlyName, IsBoot, IsSystem, PartitionStyle)
+        Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($disks) -Depth 3
     }
     'GetDisk' {
-        $disk = Get-Disk -Number ([int]$env:BOOTRA_DISK_NUMBER)
-        $disk | Select-Object Number, UniqueId, SerialNumber, Size, BusType, FriendlyName, IsBoot, IsSystem, PartitionStyle |
-            ConvertTo-Json -Depth 3
+        $disk = Storage\Get-Disk -Number ([int]$env:BOOTRA_DISK_NUMBER)
+        $disk | Microsoft.PowerShell.Utility\Select-Object Number, UniqueId, SerialNumber, Size, BusType, FriendlyName, IsBoot, IsSystem, PartitionStyle |
+            Microsoft.PowerShell.Utility\ConvertTo-Json -Depth 3
     }
     'PartitionDisk' {
         $number = [int]$env:BOOTRA_DISK_NUMBER
@@ -156,11 +172,11 @@ switch ($Mode) {
             $changed = $false
             try {
                 if ($Disk.IsOffline) {
-                    Set-Disk -Number $DiskNumber -IsOffline $false
+                    Storage\Set-Disk -Number $DiskNumber -IsOffline $false
                     $changed = $true
                 }
                 if ($Disk.IsReadOnly) {
-                    Set-Disk -Number $DiskNumber -IsReadOnly $false
+                    Storage\Set-Disk -Number $DiskNumber -IsReadOnly $false
                     $changed = $true
                 }
             } catch {
@@ -178,7 +194,7 @@ switch ($Mode) {
         function Get-DiskPartitionCount {
             param([int]$DiskNumber)
             try {
-                $parts = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction Stop)
+                $parts = @(Storage\Get-Partition -DiskNumber $DiskNumber -ErrorAction Stop)
                 return $parts.Count
             } catch {
                 # Only "no partitions exist" means zero; any other error
@@ -187,20 +203,20 @@ switch ($Mode) {
                 throw
             }
         }
-        # Clear-Disk -> Initialize-Disk race: right after clearing, the disk
-        # may not report RAW yet (Initialize-Disk then fails with StorageWMI
+        # Storage\Clear-Disk -> Storage\Initialize-Disk race: right after clearing, the disk
+        # may not report RAW yet (Storage\Initialize-Disk then fails with StorageWMI
         # 41001), and some Windows builds keep the old partition style with
         # no partitions. Poll until RAW, accept a stable requested style
-        # with zero partitions, and retry Clear-Disk once before failing.
+        # with zero partitions, and retry Storage\Clear-Disk once before failing.
         $initialized = $false
         $lastStyle = 'unknown'
         $lastPartitionCount = 'unknown'
         for ($attempt = 1; $attempt -le 2 -and -not $initialized; $attempt++) {
             $disk = Ensure-DiskOnlineWritable -DiskNumber $number -Disk (Get-SafeUsbDisk -DiskNumber $number)
-            Clear-Disk -Number $number -RemoveData -RemoveOEM -Confirm:$false
-            $deadline = (Get-Date).AddSeconds(30)
+            Storage\Clear-Disk -Number $number -RemoveData -RemoveOEM -Confirm:$false
+            $deadline = (Microsoft.PowerShell.Utility\Get-Date).AddSeconds(30)
             $stablePolls = 0
-            while ((Get-Date) -lt $deadline -and -not $initialized) {
+            while ((Microsoft.PowerShell.Utility\Get-Date) -lt $deadline -and -not $initialized) {
                 try {
                     $disk = Ensure-DiskOnlineWritable -DiskNumber $number -Disk (Get-SafeUsbDisk -DiskNumber $number)
                 } catch {
@@ -216,7 +232,7 @@ switch ($Mode) {
                 $lastPartitionCount = Get-DiskPartitionCount -DiskNumber $number
                 if ($lastStyle -eq 'RAW' -and $lastPartitionCount -eq 0) {
                     try {
-                        Initialize-Disk -Number $number -PartitionStyle $requestedStyle | Out-Null
+                        Storage\Initialize-Disk -Number $number -PartitionStyle $requestedStyle | Microsoft.PowerShell.Utility\Out-Null
                         $initialized = $true
                     } catch {
                         $initError = $_.Exception.Message
@@ -233,7 +249,7 @@ switch ($Mode) {
                         } elseif ($attempt -lt 2) {
                             break
                         } else {
-                            throw "Initialize-Disk failed: $initError"
+                            throw "Storage\Initialize-Disk failed: $initError"
                         }
                     }
                 } elseif ($lastStyle -eq $requestedStyle -and $lastPartitionCount -eq 0) {
@@ -273,57 +289,57 @@ switch ($Mode) {
         $dataSize = $diskSize - 1048576 - ($bootMB * 1MB) - 1048576
         $dataSize = $dataSize - ($dataSize % 1048576)
         if ($dataSize -lt (512MB)) { throw "USB drive is too small for the Bootra layout" }
-        $dataPart = New-Partition -DiskNumber $number -Offset 1048576 -Size $dataSize
+        $dataPart = Storage\New-Partition -DiskNumber $number -Offset 1048576 -Size $dataSize
         if ($env:BOOTRA_PARTITION_STYLE -eq 'GPT') {
             # Real ESP partition type (as Ventoy/Rufus create): some
             # UEFI firmware only offers the fallback loader on an
             # ESP-typed partition, not on a basic-data FAT32 one.
-            $bootPart = New-Partition -DiskNumber $number -Size ($bootMB * 1MB) -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+            $bootPart = Storage\New-Partition -DiskNumber $number -Size ($bootMB * 1MB) -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
         } else {
-            $bootPart = New-Partition -DiskNumber $number -Size ($bootMB * 1MB)
+            $bootPart = Storage\New-Partition -DiskNumber $number -Size ($bootMB * 1MB)
         }
         if ($env:BOOTRA_PARTITION_STYLE -eq 'MBR') {
-            Set-Partition -DiskNumber $number -PartitionNumber $bootPart.PartitionNumber -IsActive $true
+            Storage\Set-Partition -DiskNumber $number -PartitionNumber $bootPart.PartitionNumber -IsActive $true
         }
         # Windows must not have auto-assigned letters; remove any it did
         # and verify both partitions are letterless before returning.
         foreach ($created in @($bootPart, $dataPart)) {
-            $part = Get-Partition -DiskNumber $number -PartitionNumber $created.PartitionNumber
+            $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $created.PartitionNumber
             $letter = "$($part.DriveLetter)"
             if ($letter -match '^[A-Za-z]$') {
-                Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $part.PartitionNumber -AccessPath "$letter`:\"
-                $part = Get-Partition -DiskNumber $number -PartitionNumber $created.PartitionNumber
+                Storage\Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $part.PartitionNumber -AccessPath "$letter`:\"
+                $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $created.PartitionNumber
                 if ("$($part.DriveLetter)" -match '^[A-Za-z]$') {
                     throw "Drive letter $($part.DriveLetter): could not be removed from new partition $($part.PartitionNumber)"
                 }
             }
         }
-        $bootPart = Get-Partition -DiskNumber $number -PartitionNumber $bootPart.PartitionNumber
-        $dataPart = Get-Partition -DiskNumber $number -PartitionNumber $dataPart.PartitionNumber
-        [PSCustomObject]@{ BootPartition = $bootPart.PartitionNumber; DataPartition = $dataPart.PartitionNumber; BootOffset = [int64]$bootPart.Offset; DataOffset = [int64]$dataPart.Offset } | ConvertTo-Json
+        $bootPart = Storage\Get-Partition -DiskNumber $number -PartitionNumber $bootPart.PartitionNumber
+        $dataPart = Storage\Get-Partition -DiskNumber $number -PartitionNumber $dataPart.PartitionNumber
+        [PSCustomObject]@{ BootPartition = $bootPart.PartitionNumber; DataPartition = $dataPart.PartitionNumber; BootOffset = [int64]$bootPart.Offset; DataOffset = [int64]$dataPart.Offset } | Microsoft.PowerShell.Utility\ConvertTo-Json
     }
     'FormatPartitions' {
         # Format the two letterless partitions created by PartitionDisk
         # (after the legacy boot code was written), then assign letters.
-        # Format-Volume -Partition formats a new volume on an existing
+        # Storage\Format-Volume -Partition formats a new volume on an existing
         # partition without needing a drive letter (Microsoft docs; the
         # Windows To Go procedure uses exactly this order).
         $number = [int]$env:BOOTRA_DISK_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Out-Null
-        $bootPart = Get-Partition -DiskNumber $number -PartitionNumber ([int]$env:BOOTRA_BOOT_PARTITION)
-        $dataPart = Get-Partition -DiskNumber $number -PartitionNumber ([int]$env:BOOTRA_DATA_PARTITION)
+        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $bootPart = Storage\Get-Partition -DiskNumber $number -PartitionNumber ([int]$env:BOOTRA_BOOT_PARTITION)
+        $dataPart = Storage\Get-Partition -DiskNumber $number -PartitionNumber ([int]$env:BOOTRA_DATA_PARTITION)
         # Boot partition is 50 MiB (v0.7.2): pin a 512-byte
         # allocation unit so the FAT32 cluster count stays above
         # the 65525-cluster FAT32 minimum (~100k clusters here).
-        Format-Volume -Partition $bootPart -FileSystem FAT32 -AllocationUnitSize 512 -NewFileSystemLabel $env:BOOTRA_BOOT_LABEL -Confirm:$false | Out-Null
-        Format-Volume -Partition $dataPart -FileSystem NTFS -NewFileSystemLabel $env:BOOTRA_DATA_LABEL -Confirm:$false | Out-Null
+        Storage\Format-Volume -Partition $bootPart -FileSystem FAT32 -AllocationUnitSize 512 -NewFileSystemLabel $env:BOOTRA_BOOT_LABEL -Confirm:$false | Microsoft.PowerShell.Utility\Out-Null
+        Storage\Format-Volume -Partition $dataPart -FileSystem NTFS -NewFileSystemLabel $env:BOOTRA_DATA_LABEL -Confirm:$false | Microsoft.PowerShell.Utility\Out-Null
         function Get-AssignedLetter {
             param([int]$PartitionNumber)
-            $part = Get-Partition -DiskNumber $number -PartitionNumber $PartitionNumber
+            $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $PartitionNumber
             $letter = "$($part.DriveLetter)"
             if ($letter -notmatch '^[A-Za-z]$') {
                 Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $PartitionNumber -AssignDriveLetter
-                $part = Get-Partition -DiskNumber $number -PartitionNumber $PartitionNumber
+                $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $PartitionNumber
                 $letter = "$($part.DriveLetter)"
             }
             if ($letter -notmatch '^[A-Za-z]$') {
@@ -333,22 +349,22 @@ switch ($Mode) {
         }
         $bootLetter = Get-AssignedLetter -PartitionNumber $bootPart.PartitionNumber
         $dataLetter = Get-AssignedLetter -PartitionNumber $dataPart.PartitionNumber
-        [PSCustomObject]@{ BootLetter = $bootLetter; DataLetter = $dataLetter } | ConvertTo-Json
+        [PSCustomObject]@{ BootLetter = $bootLetter; DataLetter = $dataLetter } | Microsoft.PowerShell.Utility\ConvertTo-Json
     }
     'Partitions' {
         # All partitions, including the hidden letterless boot partition.
         $number = [int]$env:BOOTRA_DISK_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Out-Null
+        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
         $result = @()
         try {
-            $parts = @(Get-Partition -DiskNumber $number -ErrorAction Stop)
+            $parts = @(Storage\Get-Partition -DiskNumber $number -ErrorAction Stop)
         } catch {
             # Blank/RAW disk: no partitions exist yet. Only that error
             # means an empty list; anything else must surface.
             if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $parts = @() } else { throw }
         }
         foreach ($part in $parts) {
-            $volume = $part | Get-Volume -ErrorAction SilentlyContinue
+            $volume = $part | Storage\Get-Volume -ErrorAction SilentlyContinue
             $letter = "$($part.DriveLetter)"
             if ($letter -notmatch '^[A-Za-z]$') { $letter = "" }
             $accessPath = ""
@@ -366,14 +382,14 @@ switch ($Mode) {
                 Offset = [int64]$part.Offset
             }
         }
-        ConvertTo-Json -InputObject @($result) -Depth 3
+        Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($result) -Depth 3
     }
     'AssignLetter' {
         # Temporarily give the hidden boot partition a drive letter (update).
         $number = [int]$env:BOOTRA_DISK_NUMBER
         $partition = [int]$env:BOOTRA_PARTITION_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Out-Null
-        $part = Get-Partition -DiskNumber $number -PartitionNumber $partition
+        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $partition
         $letter = "$($part.DriveLetter)"
         if ($letter -notmatch '^[A-Za-z]$') {
             $preferred = "$env:BOOTRA_PREFERRED_LETTER"
@@ -387,28 +403,28 @@ switch ($Mode) {
             if (-not $assigned) {
                 Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AssignDriveLetter
             }
-            $part = Get-Partition -DiskNumber $number -PartitionNumber $partition
+            $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $partition
             $letter = "$($part.DriveLetter)"
         }
         if ($letter -notmatch '^[A-Za-z]$') {
             throw "Could not assign a drive letter to partition $partition"
         }
-        Write-Output $letter
+        Microsoft.PowerShell.Utility\Write-Output $letter
     }
     'RemoveLetter' {
         # Hide a partition from Explorer by removing its drive letter.
         $number = [int]$env:BOOTRA_DISK_NUMBER
         $partition = [int]$env:BOOTRA_PARTITION_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Out-Null
-        $part = Get-Partition -DiskNumber $number -PartitionNumber $partition
+        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $partition
         # Remove only the drive-letter access path. Folder mount
         # points the user created are theirs and stay untouched.
         foreach ($accessPath in @($part.AccessPaths)) {
             if ("$accessPath" -match '^[A-Za-z]:\\$') {
-                Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AccessPath "$accessPath"
+                Storage\Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AccessPath "$accessPath"
             }
         }
-        $part = Get-Partition -DiskNumber $number -PartitionNumber $partition
+        $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $partition
         if ("$($part.DriveLetter)" -match '^[A-Za-z]$') {
             throw "Drive letter $($part.DriveLetter): is still assigned to partition $partition"
         }
@@ -421,23 +437,23 @@ switch ($Mode) {
     'SetLabel' {
         # Migrate an old volume label (update); contents are not touched.
         $number = [int]$env:BOOTRA_DISK_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Out-Null
-        $part = Get-Partition -DriveLetter $env:BOOTRA_LETTER
+        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $part = Storage\Get-Partition -DriveLetter $env:BOOTRA_LETTER
         if ($part.DiskNumber -ne $number) {
             throw "Drive $($env:BOOTRA_LETTER): does not belong to the selected disk"
         }
         if ($env:BOOTRA_PARTITION_NUMBER -and $part.PartitionNumber -ne [int]$env:BOOTRA_PARTITION_NUMBER) {
             throw "Drive $($env:BOOTRA_LETTER): is not the expected partition"
         }
-        Set-Volume -DriveLetter $env:BOOTRA_LETTER -NewFileSystemLabel $env:BOOTRA_LABEL
-        $volume = Get-Volume -DriveLetter $env:BOOTRA_LETTER
+        Storage\Set-Volume -DriveLetter $env:BOOTRA_LETTER -NewFileSystemLabel $env:BOOTRA_LABEL
+        $volume = Storage\Get-Volume -DriveLetter $env:BOOTRA_LETTER
         if ("$($volume.FileSystemLabel)" -ne $env:BOOTRA_LABEL) {
             throw "Volume label did not change to $($env:BOOTRA_LABEL)"
         }
     }
     'LetterDisk' {
-        $part = Get-Partition -DriveLetter $env:BOOTRA_LETTER
-        Write-Output "$($part.DiskNumber),$($part.PartitionNumber)"
+        $part = Storage\Get-Partition -DriveLetter $env:BOOTRA_LETTER
+        Microsoft.PowerShell.Utility\Write-Output "$($part.DiskNumber),$($part.PartitionNumber)"
     }
     default { throw "Unknown helper mode: $Mode" }
 }
@@ -456,7 +472,37 @@ switch ($Mode) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let script_path = std::env::temp_dir().join(format!(
+        // Script folder: <Windows>\Temp from the real system
+        // directory, never temp_dir() (which follows the
+        // inherited TEMP variable - a planted TEMP could point
+        // this elevated write at a junction, v0.7.6). Every
+        // ancestor must be a real directory, not a reparse
+        // point; anything else fails closed.
+        let Some(sysdir) = raw::system_directory() else {
+            return Err(
+                "Windows system directory not found; operation stopped.".into(),
+            );
+        };
+        let temp_dir = sysdir
+            .parent()
+            .map(|win_root| win_root.join("Temp"))
+            .unwrap_or_else(|| sysdir.join("Temp"));
+        for ancestor in temp_dir.ancestors() {
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta)
+                    if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => {
+                    return Err(
+                        "System temp folder is not a plain directory; operation stopped."
+                            .into(),
+                    );
+                }
+            }
+            if ancestor.parent().is_none() {
+                break;
+            }
+        }
+        let script_path = temp_dir.join(format!(
             "BootraHelper-{}-{}-{}-{}.ps1",
             std::process::id(),
             nanos,
@@ -525,11 +571,12 @@ switch ($Mode) {
         // GetSystemDirectoryW, not an environment variable): never
         // run a powershell.exe planted beside Bootra.exe or found
         // through PATH. Missing means stop, not fall back.
-        let ps_path = raw::system_directory().map(|dir| {
-            dir.join("WindowsPowerShell")
+        let ps_path = Some(
+            sysdir
+                .join("WindowsPowerShell")
                 .join("v1.0")
-                .join("powershell.exe")
-        });
+                .join("powershell.exe"),
+        );
         let ps_path = match ps_path {
             Some(path) if path.is_file() => path,
             _ => {
@@ -1125,12 +1172,25 @@ switch ($Mode) {
             }
             write_file(&rel(root, "bootra\\BootraMount64.exe"), MOUNT_64, log)?;
             write_file(&rel(root, "bootra\\BootraMount32.exe"), MOUNT_32, log)?;
-            write_file(&rel(root, "bootra\\imdisk64.sys"), IMDISK_SYS_64, log)?;
-            write_file(&rel(root, "bootra\\imdisk32.sys"), IMDISK_SYS_32, log)?;
-            write_file(&rel(root, "bootra\\imdisk64.exe"), IMDISK_EXE_64, log)?;
-            write_file(&rel(root, "bootra\\imdisk32.exe"), IMDISK_EXE_32, log)?;
-            write_file(&rel(root, "bootra\\imdisk64.cpl"), IMDISK_CPL_64, log)?;
-            write_file(&rel(root, "bootra\\imdisk32.cpl"), IMDISK_CPL_32, log)?;
+            // ImDisk driver/program copies are no longer written
+            // to the USB (v0.7.6: BootraMount installs only its
+            // embedded copies); remove stale ones an older
+            // version left on either partition.
+            for stale in [
+                "bootra\\imdisk64.sys",
+                "bootra\\imdisk32.sys",
+                "bootra\\imdisk64.exe",
+                "bootra\\imdisk32.exe",
+                "bootra\\imdisk64.cpl",
+                "bootra\\imdisk32.cpl",
+            ] {
+                let path = rel(root, stale);
+                if path.is_file() {
+                    std::fs::remove_file(&path)
+                        .map_err(|e| format!("Cannot remove {}: {e}", path.display()))?;
+                    log_line(log, &format!("Remove {stale} (embedded in helper since v0.7.6)"));
+                }
+            }
             write_file(
                 &rel(root, "bootra\\LICENSES.txt"),
                 licenses_text().as_bytes(),
@@ -1151,6 +1211,7 @@ switch ($Mode) {
             let path = data_root.join(folder);
             if path.is_dir() {
                 set_file_attributes(&path, 0x2 | 0x4)?;
+                lock_data_folder(&path, log);
             }
         }
         if settings.boot_mode == BootMode::Legacy {
@@ -1167,6 +1228,45 @@ switch ($Mode) {
         Ok(())
     }
 
+
+    /// Locks a Bootra folder on the writable NTFS data partition
+    /// (v0.7.6): Administrators/SYSTEM full, standard users
+    /// read+execute only, no inheritance from the partition root
+    /// the user copies ISOs into. Hidden/system attributes alone
+    /// never stopped a non-admin process from swapping wimboot,
+    /// BootraMount or grub.cfg in the mirror GRUB loads. Runs
+    /// icacls.exe from the real system directory through
+    /// hidden_command (clean environment). Non-fatal: a failure
+    /// is logged as a clear warning and the drive still works,
+    /// but the mirror then stays user-writable.
+    fn lock_data_folder(path: &Path, log: Log) {
+        let Some(sysdir) = raw::system_directory() else {
+            log_line(log, "Warning: system directory not found; data-partition Bootra folder not locked.");
+            return;
+        };
+        let icacls = sysdir.join("icacls.exe");
+        let result = hidden_command(&icacls)
+            .args(icacls_lock_args(&path.to_string_lossy()))
+            .output();
+        match result {
+            Ok(out) if out.status.success() => {
+                log_line(log, &format!("Lock {} (administrators only)", path.display()));
+            }
+            Ok(out) => {
+                log_line(log, &format!(
+                    "Warning: could not lock {} (icacls exit {}); the folder stays writable by standard users.",
+                    path.display(),
+                    out.status.code().unwrap_or(-1)
+                ));
+            }
+            Err(e) => {
+                log_line(log, &format!(
+                    "Warning: could not lock {} ({e}); the folder stays writable by standard users.",
+                    path.display()
+                ));
+            }
+        }
+    }
 
     /// Generates bootra\BCD-win7 with the host's own bcdedit.exe: a
     /// WinPE ramdisk BCD with testsigning ON, used only for
@@ -1907,30 +2007,6 @@ switch ($Mode) {
                 MOUNT_32.to_vec(),
             ),
             (
-                rel(&boot_root, "bootra\\imdisk64.sys"),
-                IMDISK_SYS_64.to_vec(),
-            ),
-            (
-                rel(&boot_root, "bootra\\imdisk32.sys"),
-                IMDISK_SYS_32.to_vec(),
-            ),
-            (
-                rel(&boot_root, "bootra\\imdisk64.exe"),
-                IMDISK_EXE_64.to_vec(),
-            ),
-            (
-                rel(&boot_root, "bootra\\imdisk32.exe"),
-                IMDISK_EXE_32.to_vec(),
-            ),
-            (
-                rel(&boot_root, "bootra\\imdisk64.cpl"),
-                IMDISK_CPL_64.to_vec(),
-            ),
-            (
-                rel(&boot_root, "bootra\\imdisk32.cpl"),
-                IMDISK_CPL_32.to_vec(),
-            ),
-            (
                 rel(&boot_root, "bootra\\winpeshl.ini"),
                 winpeshl_ini_content().into_bytes(),
             ),
@@ -1960,12 +2036,14 @@ switch ($Mode) {
             }
         }
         for (path, expected) in checks {
-            // Full content hash, not just size: same-size corruption
-            // or a swapped file must fail verification.
+            // Full content compare, not just size: same-size
+            // corruption or a swapped file must fail verification.
             let actual = std::fs::read(&path).unwrap_or_default();
-            if actual.len() != expected.len()
-                || crate::sha256::sha256(&actual) != crate::sha256::sha256(&expected)
-            {
+            // Direct byte compare (v0.7.7): hashing both sides
+            // copied and SHA-256'd ~14 MB of embedded constants
+            // on every verify for no benefit - `expected` is
+            // already in memory, equality is the exact check.
+            if actual != expected {
                 return Err(format!(
                     "Verification failed: {} missing or incomplete",
                     path.display()
@@ -1997,20 +2075,12 @@ switch ($Mode) {
             ("bootra\\wimboot.i386", WIMBOOT_I386.to_vec()),
             ("bootra\\BootraMount64.exe", MOUNT_64.to_vec()),
             ("bootra\\BootraMount32.exe", MOUNT_32.to_vec()),
-            ("bootra\\imdisk64.sys", IMDISK_SYS_64.to_vec()),
-            ("bootra\\imdisk32.sys", IMDISK_SYS_32.to_vec()),
-            ("bootra\\imdisk64.exe", IMDISK_EXE_64.to_vec()),
-            ("bootra\\imdisk32.exe", IMDISK_EXE_32.to_vec()),
-            ("bootra\\imdisk64.cpl", IMDISK_CPL_64.to_vec()),
-            ("bootra\\imdisk32.cpl", IMDISK_CPL_32.to_vec()),
             ("bootra\\LICENSES.txt", licenses_text().into_bytes()),
             ("boot\\grub\\grubenv", grubenv_content()),
         ] {
             let path = rel(&data_root, relative);
             let actual = std::fs::read(&path).unwrap_or_default();
-            if actual.len() != expected.len()
-                || crate::sha256::sha256(&actual) != crate::sha256::sha256(&expected)
-            {
+            if actual != expected {
                 return Err(format!(
                     "Verification failed: {} missing or incomplete",
                     path.display()
@@ -2280,6 +2350,10 @@ switch ($Mode) {
             .map(|d| std::env::set_current_dir(d).is_err())
             .unwrap_or(true)
         {
+            // Hide the boot partition again (v0.7.7): returning
+            // here without it left the temporary boot-partition
+            // drive letter visible in Explorer.
+            let _ = hide_boot_partition(snapshot, layout.boot_partition, log);
             return Err(
                 "Boot files were updated, but the Legacy boot code was not rewritten (could not move the working directory off the USB drive). Your ISO files were not touched."
                     .into(),
@@ -2294,6 +2368,9 @@ switch ($Mode) {
             if let Some(cwd) = &saved_cwd {
                 let _ = std::env::set_current_dir(cwd);
             }
+            // Same letter-leak guard as the safe_cwd path above:
+            // a failed letter removal may leave it assigned.
+            let _ = hide_boot_partition(snapshot, layout.boot_partition, log);
             return Err(format!(
                 "{e}\nBoot files were updated, but the Legacy boot code was not rewritten. Your ISO files were not touched."
             ));

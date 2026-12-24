@@ -12,7 +12,7 @@ pub mod json;
 pub mod sha256;
 
 pub const APP_NAME: &str = "Bootra";
-pub const APP_VERSION: &str = "0.7.5";
+pub const APP_VERSION: &str = "0.7.7";
 /// Internal label of the hidden FAT32 boot partition (SECOND on disk
 /// since v0.6.1, no drive letter after prepare, so Explorer shows one
 /// drive only). Data is first: Windows 7 mounts only the first
@@ -45,6 +45,11 @@ pub const AUTORUN_FILE: &str = "autorun.inf";
 /// version - never random, never per-drive - and must never
 /// change, or every previously prepared drive would be locked out
 /// of Update. It is an identification code, not a secret.
+/// The public source copy deliberately carries a placeholder
+/// here instead of the real code, so a build from public source
+/// writes/checks the placeholder and its Update stays disabled
+/// for drives prepared by the official build (and vice versa);
+/// only the official build carries the real fixed code.
 pub const BOOTRA_FIXED_CODE: &str = "BOOTRA-CODE-REPLACE-WITH-YOUR-OWN";
 /// Marker line prefix carrying the fixed code.
 pub const BOOTRA_CODE_LINE_PREFIX: &str = "Bootra code: ";
@@ -59,6 +64,127 @@ pub const BOOTRA_CODE_LINE_PREFIX: &str = "Bootra code: ";
 /// creates the 50 MB layout.
 pub const BOOT_PARTITION_MB: i64 = 50;
 const GIB: i64 = 1024 * 1024 * 1024;
+
+/// Environment for every child process Bootra starts (powershell.exe,
+/// bcdedit.exe, icacls.exe). Bootra runs elevated
+/// (requireAdministrator), so a child must never inherit the
+/// parent's environment: a crafted PSModulePath/PATH/TEMP in the
+/// launching environment could otherwise make PowerShell
+/// auto-load a planted module or use a planted temp folder with
+/// administrator rights (v0.7.6 security fix). The engine clears
+/// the environment and applies exactly this allowlist, derived
+/// only from the real system directory (GetSystemDirectoryW),
+/// never from environment variables. `system_dir` is e.g.
+/// `C:\\Windows\\System32`.
+pub fn child_env(system_dir: &str) -> Vec<(String, String)> {
+    let sys = system_dir.trim_end_matches(['\\', '/']);
+    // Windows root = parent of System32 (C:\\Windows).
+    let win_root = match sys.rfind('\\') {
+        Some(i) if i > 0 => &sys[..i],
+        _ => sys,
+    };
+    let mut env: Vec<(String, String)> = vec![
+        ("SystemRoot".into(), win_root.into()),
+        ("windir".into(), win_root.into()),
+        (
+            "PATH".into(),
+            format!("{sys};{sys}\\Wbem;{sys}\\WindowsPowerShell\\v1.0"),
+        ),
+        (
+            "PSModulePath".into(),
+            format!("{sys}\\WindowsPowerShell\\v1.0\\Modules"),
+        ),
+        (
+            "PATHEXT".into(),
+            ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WSF;.MSC".into(),
+        ),
+        ("COMSPEC".into(), format!("{sys}\\cmd.exe")),
+        ("TEMP".into(), format!("{win_root}\\Temp")),
+        ("TMP".into(), format!("{win_root}\\Temp")),
+        ("OS".into(), "Windows_NT".into()),
+    ];
+    // SystemDrive (e.g. "C:") only when the path really has one.
+    let bytes = win_root.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        env.push(("SystemDrive".into(), win_root[..2].into()));
+    }
+    env
+}
+
+/// icacls arguments that lock a Bootra folder on the writable NTFS
+/// data partition (the hidden `bootra`/`boot` mirror GRUB and
+/// WinPE load executables from) to Administrators/SYSTEM full
+/// control and read+execute for standard users, with inheritance
+/// from the user-writable partition root removed (v0.7.6 security
+/// fix). SIDs, not account names, so it works on any Windows
+/// language. Prepare/Update run elevated, so they keep full
+/// access; a non-admin process can no longer swap wimboot, the
+/// WinPE helper or grub.cfg on the data partition.
+pub fn icacls_lock_args(path: &str) -> Vec<String> {
+    vec![
+        path.into(),
+        "/inheritance:r".into(),
+        "/grant:r".into(),
+        // Administrators, SYSTEM: full; Users: read+execute.
+        "*S-1-5-32-544:(OI)(CI)F".into(),
+        "*S-1-5-18:(OI)(CI)F".into(),
+        "*S-1-5-32-545:(OI)(CI)RX".into(),
+        "/T".into(),
+        "/C".into(),
+        "/Q".into(),
+    ]
+}
+
+/// GRUB snippet that sets $bootdev to the Bootra partition,
+/// probing the disk GRUB itself was booted from FIRST (v0.7.6
+/// security fix). Before, hd0 was always probed before hd1, so
+/// when the USB drive enumerated as hd1 a planted
+/// BootraCopyMode.txt + bootra/grub.cfg on the internal disk
+/// (hd0) hijacked the boot. The boot disk is derived from
+/// $cmdpath (EFI: the ESP GRUB was loaded from), $root/$prefix
+/// (BIOS: the boot drive / the partition embed.cfg found), then
+/// $cmddevice; only if none of those names a disk, or that disk
+/// has no Bootra partition, are the other disks probed, with
+/// `search` as the last fallback. Within a disk the data
+/// (marker) partition is still preferred over the boot
+/// partition (v0.7.3 HP Legacy fix). The same text is embedded
+/// in grub/embed.cfg; keep the two in sync (a test checks).
+pub fn grub_bootdev_probe() -> String {
+    format!(
+        r#"set bootdisk=""
+for src in "$cmdpath" "$root" "$prefix" "$cmddevice"; do
+  if [ -z "$bootdisk" ]; then
+    regexp --set=1:bootdisk '^\(?(hd[0-9]+)[,)]' "$src"
+  fi
+  if [ -z "$bootdisk" ]; then
+    regexp --set=1:bootdisk '^(hd[0-9]+)$' "$src"
+  fi
+done
+set bootdev=""
+for pass in 1 2; do
+  for dev in hd0,msdos1 hd0,gpt1 hd0,msdos2 hd0,gpt2 hd1,msdos1 hd1,gpt1 hd1,msdos2 hd1,gpt2; do
+    if [ -z "$bootdev" ]; then
+      set try=1
+      if [ "$pass" = "1" ]; then
+        regexp --set=1:devdisk '^(hd[0-9]+),' "$dev"
+        if [ "$devdisk" != "$bootdisk" ]; then set try=0; fi
+      fi
+      if [ "$try" = "1" ]; then
+        if [ -f ($dev)/{marker} ]; then
+          if [ -f ($dev)/bootra/grub.cfg ]; then
+            set bootdev="$dev"
+          fi
+        fi
+      fi
+    fi
+  done
+done
+if [ -z "$bootdev" ]; then
+  search --no-floppy --file /bootra/grub.cfg --set=bootdev
+fi"#,
+        marker = DATA_MARKER
+    )
+}
 
 /// Display-only cleanup for drive serial / unique-id strings, which often
 /// carry non-printable or non-ASCII garbage that renders as tofu boxes.
@@ -795,25 +921,13 @@ set enable_progress_indicator=1
 terminal_output console
 set gfxmode=text
 set gfxpayload=text
-# Prefer the DATA partition's mirror (v0.7.3): it is the first
-# partition, at the start of the disk. The boot partition is last,
-# and some BIOSes (HP mini PCs) cannot read that far in Legacy
-# mode - GRUB search finds the boot partition first and hangs
-# there, black screen with a blinking cursor. Explicit devices in
-# order, data (marker) partition first; search only as fallback.
-set bootdev=""
-for dev in hd0,msdos1 hd0,gpt1 hd0,msdos2 hd0,gpt2 hd1,msdos1 hd1,gpt1 hd1,msdos2 hd1,gpt2; do
-  if [ -z "$bootdev" ]; then
-    if [ -f ($dev)/{marker} ]; then
-      if [ -f ($dev)/bootra/grub.cfg ]; then
-        set bootdev="$dev"
-      fi
-    fi
-  fi
-done
-if [ -z "$bootdev" ]; then
-  search --no-floppy --file /bootra/grub.cfg --set=bootdev
-fi
+# Boot-device disk first (v0.7.6, see grub_bootdev_probe), and
+# within it the DATA partition's mirror first (v0.7.3): it is the
+# first partition, at the start of the disk. The boot partition
+# is last, and some BIOSes (HP mini PCs) cannot read that far in
+# Legacy mode - GRUB search finds the boot partition first and
+# hangs there, black screen with a blinking cursor.
+{bootdev_probe}
 set datadev=""
 regexp --set=1:bootdisk '^(hd[0-9]+),' "$bootdev"
 regexp --set=1:partstyle ',(msdos|gpt)[0-9]+$' "$bootdev"
@@ -946,25 +1060,9 @@ for isofile in{scan}; do
               # hang). A flag gates every later stage instead, so a
               # failed stage can never fall through to loading.
               set bootra_ok=1
-              # Prefer the DATA partition's mirror (v0.7.3): it is the first
-              # partition, at the start of the disk. The boot partition is last,
-              # and some BIOSes (HP mini PCs) cannot read that far in Legacy
-              # mode - GRUB search finds the boot partition first and hangs
-              # there, black screen with a blinking cursor. Explicit devices in
-              # order, data (marker) partition first; search only as fallback.
-              set bootdev=""
-              for dev in hd0,msdos1 hd0,gpt1 hd0,msdos2 hd0,gpt2 hd1,msdos1 hd1,gpt1 hd1,msdos2 hd1,gpt2; do
-                if [ -z "$bootdev" ]; then
-                  if [ -f ($dev)/{marker} ]; then
-                    if [ -f ($dev)/bootra/grub.cfg ]; then
-                      set bootdev="$dev"
-                    fi
-                  fi
-                fi
-              done
-              if [ -z "$bootdev" ]; then
-                search --no-floppy --file /bootra/grub.cfg --set=bootdev
-              fi
+              # Boot-device disk first (v0.7.6), data mirror first
+              # within it (v0.7.3 HP Legacy fix).
+{bootdev_probe}
               if [ ! -f ($bootdev)/bootra/grub.cfg ]; then
                 echo "ERROR: could not find the Bootra boot partition."
                 echo "bootdev=$bootdev root=$root prefix=$prefix"
@@ -1041,25 +1139,9 @@ for isofile in{scan}; do
                 echo "  Reading boot.wim into RAM. This can take a"
                 echo "  minute on a slow USB drive."
                 echo ""
-                # Prefer the DATA partition's mirror (v0.7.3): it is the first
-              # partition, at the start of the disk. The boot partition is last,
-              # and some BIOSes (HP mini PCs) cannot read that far in Legacy
-              # mode - GRUB search finds the boot partition first and hangs
-              # there, black screen with a blinking cursor. Explicit devices in
-              # order, data (marker) partition first; search only as fallback.
-              set bootdev=""
-              for dev in hd0,msdos1 hd0,gpt1 hd0,msdos2 hd0,gpt2 hd1,msdos1 hd1,gpt1 hd1,msdos2 hd1,gpt2; do
-                if [ -z "$bootdev" ]; then
-                  if [ -f ($dev)/{marker} ]; then
-                    if [ -f ($dev)/bootra/grub.cfg ]; then
-                      set bootdev="$dev"
-                    fi
-                  fi
-                fi
-              done
-              if [ -z "$bootdev" ]; then
-                search --no-floppy --file /bootra/grub.cfg --set=bootdev
-              fi
+                # Boot-device disk first (v0.7.6), data mirror first
+              # within it (v0.7.3 HP Legacy fix).
+{bootdev_probe}
                 set root=$bootdev
                 set prefix=($bootdev)/bootra
                 if [ ! -f ($bootdev)/bootra/wimboot ]; then
@@ -1180,7 +1262,8 @@ menuentry "Power off" {{
         version = APP_VERSION,
         timeout = grub_timeout,
         marker = DATA_MARKER,
-        scan = scan
+        scan = scan,
+        bootdev_probe = grub_bootdev_probe()
     )
 }
 

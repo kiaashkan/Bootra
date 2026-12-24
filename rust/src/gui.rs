@@ -194,16 +194,12 @@ extern "system" {
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn GetSystemMetrics(index: i32) -> i32;
-    fn GetDpiForSystem() -> u32;
-    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
-    fn AdjustWindowRectExForDpi(
-        rect: *mut Rect,
-        style: u32,
-        menu: i32,
-        ex_style: u32,
-        dpi: u32,
-    ) -> i32;
+    // Pre-Windows-10-1607 fallback for AdjustWindowRectExForDpi
+    // (resolved dynamically below; never import the *ForDpi
+    // functions statically or Bootra.exe will not even load on
+    // Windows 8.1 / early Windows 10).
+    fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: i32, ex_style: u32) -> i32;
     fn IsWindow(hwnd: Hwnd) -> i32;
     fn IsDialogMessageW(hwnd: Hwnd, msg: *const Msg) -> i32;
     fn GetParent(hwnd: Hwnd) -> Hwnd;
@@ -249,6 +245,7 @@ extern "system" {
     fn CreateDIBSection(hdc: Hdc, info: *const c_void, usage: u32,
                         bits: *mut *mut c_void, section: *mut c_void,
                         offset: u32) -> *mut c_void;
+    fn GetDeviceCaps(hdc: Hdc, index: i32) -> i32;
     fn CreateFontW(
         height: i32,
         width: i32,
@@ -277,6 +274,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn GetCurrentThreadId() -> u32;
     fn CreateMutexW(attrs: *mut c_void, owner: i32, name: *const u16) -> *mut c_void;
     fn GetLastError() -> u32;
@@ -288,6 +286,90 @@ extern "system" {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// --- DPI functions, resolved dynamically (v0.7.7) -------------------
+// GetDpiForSystem / GetDpiForWindow / AdjustWindowRectExForDpi only
+// exist on Windows 10 1607+. Importing them statically made
+// Bootra.exe fail to load at all on Windows 8.1 and early
+// Windows 10, although the manifest declares 8.1 support and the
+// Storage cmdlets only need Windows 8+. Resolve them with
+// GetProcAddress and fall back to the pre-1607 equivalents
+// (system DPI via GetDeviceCaps, plain AdjustWindowRectEx).
+// Host minimum is Windows 8.1 (see README); Windows 7 as the
+// *host* is not supported (Rust std + Storage cmdlets), while
+// installing Windows 7 from the USB drive still is.
+fn user32_proc(name: &[u8]) -> usize {
+    // Callers cache their own resolved pointer in a OnceLock.
+    unsafe {
+        let module = GetModuleHandleW(wide("user32.dll").as_ptr());
+        if module.is_null() {
+            return 0;
+        }
+        GetProcAddress(module, name.as_ptr()) as usize
+    }
+}
+
+#[allow(non_snake_case)]
+unsafe fn GetDpiForSystem() -> u32 {
+    use std::sync::OnceLock;
+    static PROC: OnceLock<usize> = OnceLock::new();
+    let addr = *PROC.get_or_init(|| user32_proc(b"GetDpiForSystem\0"));
+    if addr != 0 {
+        let f: unsafe extern "system" fn() -> u32 = std::mem::transmute(addr);
+        let dpi = f();
+        if dpi != 0 {
+            return dpi;
+        }
+    }
+    // Fallback: LOGPIXELSX (88) of the screen DC.
+    let dc = GetDC(std::ptr::null_mut());
+    if dc.is_null() {
+        return 96;
+    }
+    let dpi = GetDeviceCaps(dc, 88);
+    ReleaseDC(std::ptr::null_mut(), dc);
+    if dpi > 0 {
+        dpi as u32
+    } else {
+        96
+    }
+}
+
+#[allow(non_snake_case)]
+unsafe fn GetDpiForWindow(hwnd: Hwnd) -> u32 {
+    use std::sync::OnceLock;
+    static PROC: OnceLock<usize> = OnceLock::new();
+    let addr = *PROC.get_or_init(|| user32_proc(b"GetDpiForWindow\0"));
+    if addr != 0 {
+        let f: unsafe extern "system" fn(Hwnd) -> u32 = std::mem::transmute(addr);
+        let dpi = f(hwnd);
+        if dpi != 0 {
+            return dpi;
+        }
+    }
+    GetDpiForSystem()
+}
+
+#[allow(non_snake_case)]
+unsafe fn AdjustWindowRectExForDpi(
+    rect: *mut Rect,
+    style: u32,
+    menu: i32,
+    ex_style: u32,
+    dpi: u32,
+) -> i32 {
+    use std::sync::OnceLock;
+    static PROC: OnceLock<usize> = OnceLock::new();
+    let addr = *PROC.get_or_init(|| user32_proc(b"AdjustWindowRectExForDpi\0"));
+    if addr != 0 {
+        let f: unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32 =
+            std::mem::transmute(addr);
+        return f(rect, style, menu, ex_style, dpi);
+    }
+    // Pre-1607: frame metrics are system-DPI based; callers pass a
+    // rect already scaled by sc(), so this is the correct fallback.
+    AdjustWindowRectEx(rect, style, menu, ex_style)
 }
 
 fn current_dpi() -> u32 {
@@ -625,11 +707,19 @@ fn invalidate_progress(hwnd: Hwnd) {
 }
 
 fn notify_parent(hwnd: Hwnd, code: u32) {
+    // PostMessage, never SendMessage (v0.7.7): every caller holds
+    // a live &mut to its control state, and a synchronous
+    // WM_COMMAND lets the parent re-enter the same control's
+    // wndproc (CB_GETCURSEL, BM_GETCHECK, EnableWindow, ...),
+    // creating a second &mut to the same state - aliasing UB.
+    // Posting defers the notification until the caller has
+    // returned; control state is always updated before notify,
+    // so the parent reads the new value when it handles it.
     unsafe {
         let parent = GetParent(hwnd);
         if !parent.is_null() {
             let id = GetDlgCtrlID(hwnd) as usize & 0xFFFF;
-            SendMessageW(
+            PostMessageW(
                 parent,
                 WM_COMMAND,
                 (code as usize) << 16 | id,
