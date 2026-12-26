@@ -34,6 +34,7 @@ const MSG_LOG: u32 = WM_APP + 1;
 const MSG_RESULT: u32 = WM_APP + 2;
 const MSG_DISKS: u32 = WM_APP + 3;
 const MSG_STATUS: u32 = WM_APP + 4;
+const MSG_UPDATE_CHECK: u32 = WM_APP + 5;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
@@ -45,6 +46,7 @@ const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 
 const SS_LEFT: u32 = 0x0000;
+const SS_CENTER: u32 = 0x0001;
 const SS_NOPREFIX: u32 = 0x0080;
 const ES_NUMBER: u32 = 0x2000;
 const CBN_SELCHANGE: u32 = 1;
@@ -90,6 +92,7 @@ const ID_LOG: i32 = 111;
 const ID_ABOUT: i32 = 112;
 const ID_MODAL_OK: i32 = 201;
 const ID_MODAL_CANCEL: i32 = 202;
+const ID_MODAL_LINK: i32 = 203;
 
 const WIN_W: i32 = 560;
 const WIN_H: i32 = 650;
@@ -2403,6 +2406,7 @@ struct App {
     timeout_focused: bool,
     pending: Vec<(u32, usize, isize)>,
     pending_dpi: Option<u32>,
+    pending_update: Option<UpdateInfo>,
 }
 
 impl App {
@@ -2884,6 +2888,151 @@ fn request_status(app: &mut App) {
     });
 }
 
+
+// ---------------------------------------------------------------------------
+// Update check + opening links (no console, no user data sent)
+// ---------------------------------------------------------------------------
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(hwnd: Hwnd, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> *mut c_void;
+}
+
+fn open_url(url: &str) {
+    // Only ever called with our own https://github.com/ URLs.
+    if !url.starts_with("https://github.com/") {
+        return;
+    }
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide("open").as_ptr(),
+            wide(url).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOW,
+        );
+    }
+}
+
+#[link(name = "winhttp")]
+extern "system" {
+    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> *mut c_void;
+    fn WinHttpConnect(session: *mut c_void, server: *const u16, port: u16, reserved: u32) -> *mut c_void;
+    fn WinHttpOpenRequest(connect: *mut c_void, verb: *const u16, object: *const u16, version: *const u16, referrer: *const u16, accept: *const *const u16, flags: u32) -> *mut c_void;
+    fn WinHttpSetTimeouts(handle: *mut c_void, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
+    fn WinHttpSendRequest(request: *mut c_void, headers: *const u16, headers_len: u32, optional: *mut c_void, optional_len: u32, total_len: u32, context: usize) -> i32;
+    fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(request: *mut c_void, info: u32, name: *const u16, buffer: *mut c_void, len: *mut u32, index: *mut u32) -> i32;
+    fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, to_read: u32, read: *mut u32) -> i32;
+    fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+}
+
+/// GET the GitHub latest-release JSON. Any failure (offline, DNS,
+/// HTTP error, oversize) returns None silently.
+fn fetch_latest_release() -> Option<UpdateInfo> {
+    unsafe {
+        let session = WinHttpOpen(
+            wide(&format!("Bootra/{APP_VERSION}")).as_ptr(),
+            0, // WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return None;
+        }
+        let result = (|| {
+            WinHttpSetTimeouts(session, 3000, 3000, 3000, 5000);
+            let connect = WinHttpConnect(session, wide("api.github.com").as_ptr(), 443, 0);
+            if connect.is_null() {
+                return None;
+            }
+            let request = WinHttpOpenRequest(
+                connect,
+                wide("GET").as_ptr(),
+                wide("/repos/kiaashkan/Bootra/releases/latest").as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0x0080_0000, // WINHTTP_FLAG_SECURE
+            );
+            if request.is_null() {
+                WinHttpCloseHandle(connect);
+                return None;
+            }
+            let headers = wide("Accept: application/vnd.github+json\r\n");
+            let mut body: Option<Vec<u8>> = None;
+            if WinHttpSendRequest(request, headers.as_ptr(), u32::MAX, std::ptr::null_mut(), 0, 0, 0) != 0
+                && WinHttpReceiveResponse(request, std::ptr::null_mut()) != 0
+            {
+                let mut status: u32 = 0;
+                let mut len: u32 = 4;
+                // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER
+                if WinHttpQueryHeaders(request, 19 | 0x2000_0000, std::ptr::null(), &mut status as *mut u32 as *mut c_void, &mut len, std::ptr::null_mut()) != 0
+                    && status == 200
+                {
+                    let mut data = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 8192];
+                        let mut read: u32 = 0;
+                        if WinHttpReadData(request, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut read) == 0 {
+                            break;
+                        }
+                        if read == 0 {
+                            body = Some(data);
+                            break;
+                        }
+                        data.extend_from_slice(&chunk[..read as usize]);
+                        if data.len() > 1_000_000 {
+                            break; // oversize: give up silently
+                        }
+                    }
+                }
+            }
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connect);
+            let text = String::from_utf8(body?).ok()?;
+            let info = parse_latest_release(&text)?;
+            if version_is_newer(&info.version, APP_VERSION) {
+                Some(info)
+            } else {
+                None
+            }
+        })();
+        WinHttpCloseHandle(session);
+        result
+    }
+}
+
+fn start_update_check(hwnd: Hwnd) {
+    let target = hwnd as usize;
+    std::thread::spawn(move || {
+        let info = std::panic::catch_unwind(fetch_latest_release)
+            .unwrap_or(None);
+        if info.is_some() {
+            post_boxed(target, MSG_UPDATE_CHECK, info, false);
+        }
+    });
+}
+
+fn maybe_show_update(app: &mut App) {
+    if app.busy || app.modal_depth > 0 {
+        return; // deferred; shown after the operation/modal ends
+    }
+    if let Some(info) = app.pending_update.take() {
+        let body = format!(
+            "Bootra v{} is available (you have v{}).\n\nUpdate now? The download will open in your browser.",
+            info.version, APP_VERSION
+        );
+        let go = show_modal(app.hwnd, "Update available", &body, "Update", Some("Later"), &app.fonts);
+        drain_pending(app);
+        if go {
+            open_url(&info.url);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Modal dialogs (format confirmation, update confirmation, About)
 // ---------------------------------------------------------------------------
@@ -2891,6 +3040,8 @@ fn request_status(app: &mut App) {
 struct ModalState {
     result: bool,
     done: bool,
+    /// About dialog: draw the logo centered above the text.
+    logo: bool,
 }
 
 extern "system" fn modal_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult {
@@ -2900,6 +3051,10 @@ extern "system" fn modal_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lre
             WM_COMMAND => {
                 let id = (w & 0xFFFF) as i32;
                 let code = ((w >> 16) & 0xFFFF) as u32;
+                if code == BN_CLICKED && id == ID_MODAL_LINK {
+                    open_url(GITHUB_URL);
+                    return 0;
+                }
                 if (code == BN_CLICKED && (id == ID_MODAL_OK || id == ID_MODAL_CANCEL)) || id == 2 {
                     let id = if id == 2 { ID_MODAL_CANCEL } else { id };
                     if !state_ptr.is_null() {
@@ -2910,6 +3065,15 @@ extern "system" fn modal_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lre
                     return 0;
                 }
                 DefWindowProcW(hwnd, msg, w, l)
+            }
+            WM_PAINT if !state_ptr.is_null() && (*state_ptr).logo => {
+                let (hdc, ps) = paint_begin(hwnd);
+                let mut client = Rect::default();
+                GetClientRect(hwnd, &mut client);
+                fill(hdc, 0, 0, unscale(client.right), unscale(client.bottom), COL_BG);
+                draw_logo(hdc, (unscale(client.right) - 56) / 2, 16, 56);
+                EndPaint(hwnd, &ps);
+                0
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 SetTextColor(w as Hdc, COL_INK);
@@ -3053,7 +3217,7 @@ fn show_modal(
     cancel_text: Option<&str>,
     fonts: &Fonts,
 ) -> bool {
-    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 1)
+    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 1, None)
 }
 
 fn show_modal_danger(
@@ -3064,7 +3228,7 @@ fn show_modal_danger(
     cancel_text: Option<&str>,
     fonts: &Fonts,
 ) -> bool {
-    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 2)
+    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 2, None)
 }
 
 fn show_modal_inner(
@@ -3076,6 +3240,7 @@ fn show_modal_inner(
     fonts: &Fonts,
     scrollable: bool,
     ok_kind: i32,
+    link_text: Option<&str>,
 ) -> bool {
     if !register_custom_classes() {
         return false;
@@ -3113,8 +3278,11 @@ fn show_modal_inner(
         let (natural_w, _) = dialog_text_metrics(parent, fonts.normal, body, max_w - 2 * PAD_X);
         let w = (natural_w + 2 * PAD_X).clamp(min_w, max_w);
         let text_w = w - 2 * PAD_X;
+        // About (the only modal with a link) gets a logo header.
+        let header_h = if link_text.is_some() { 72 } else { 0 };
         let max_client_h = (unscale(work.bottom - work.top) - 72).clamp(240, 480);
-        let max_text_h = (max_client_h - PAD_TOP - GAP - BTN_H - PAD_BOTTOM).max(60);
+        let max_text_h =
+            (max_client_h - PAD_TOP - header_h - GAP - BTN_H - PAD_BOTTOM).max(60);
         let mut scrollable = scrollable;
         let text_h = if scrollable {
             // BootraLog wraps inside text_w - 36 at 20px lines + padding.
@@ -3130,7 +3298,7 @@ fn show_modal_inner(
                 needed
             }
         };
-        let h = PAD_TOP + text_h + GAP + BTN_H + PAD_BOTTOM;
+        let h = PAD_TOP + header_h + text_h + GAP + BTN_H + PAD_BOTTOM;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut rect = Rect {
             left: 0,
@@ -3161,6 +3329,7 @@ fn show_modal_inner(
         let mut state = Box::new(ModalState {
             result: false,
             done: false,
+            logo: link_text.is_some(),
         });
         SetWindowLongPtrW(hwnd, -21, &mut *state as *mut ModalState as isize);
 
@@ -3170,9 +3339,16 @@ fn show_modal_inner(
             SendMessageW(view, WM_SETTEXT, 0, wide(body).as_ptr() as Lparam);
             view
         } else {
-            mk(hwnd, "STATIC", body, SS_LEFT | SS_NOPREFIX, -1, fonts.normal)
+            mk(
+                hwnd,
+                "STATIC",
+                body,
+                (if link_text.is_some() { SS_CENTER } else { SS_LEFT }) | SS_NOPREFIX,
+                -1,
+                fonts.normal,
+            )
         };
-        place(text, PAD_X, PAD_TOP, text_w, text_h);
+        place(text, PAD_X, PAD_TOP + header_h, text_w, text_h);
         // Create Cancel before the action so keyboard order matches the
         // visual left-to-right order of the right-aligned button group.
         let cancel = cancel_text.map(|t| {
@@ -3208,6 +3384,10 @@ fn show_modal_inner(
             place(ok, w - PAD_X - 168, btn_y, 168, BTN_H);
         } else {
             place(ok, w - PAD_X - 112, btn_y, 112, BTN_H);
+        }
+        let link = link_text.map(|t| mk(hwnd, "BootraButton", t, WS_TABSTOP, ID_MODAL_LINK, fonts.normal));
+        if let Some(link) = link {
+            place(link, PAD_X, btn_y, 112, BTN_H);
         }
         // Modal guard lives here so EVERY modal (confirmations,
         // About, message boxes) queues worker/device/DPI messages
@@ -3284,7 +3464,7 @@ fn show_modal_inner(
 
 fn message_box(app: &mut App, text: &str, caption: &str) {
     let parent = app.hwnd;
-    show_modal_inner(parent, caption, text, "OK", None, &app.fonts, false, 1);
+    show_modal_inner(parent, caption, text, "OK", None, &app.fonts, false, 1, None);
     // Messages queued while this modal was open must not sit stuck
     // until some later modal happens to drain them.
     drain_pending(app);
@@ -3473,12 +3653,13 @@ fn on_command(app: &mut App, id: i32, code: u32) {
             show_modal_inner(
                 app.hwnd,
                 "About Bootra",
-                &licenses_text(),
+                &about_text(),
                 "Close",
                 None,
                 &app.fonts,
-                true,
+                false,
                 0,
+                Some("GitHub"),
             );
             drain_pending(app);
         }
@@ -3583,7 +3764,7 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
         // of handling them re-entrantly under the modal.
         if std::ptr::addr_of!((*app_ptr).modal_depth).read() > 0 {
             match msg {
-                MSG_LOG | MSG_DISKS | MSG_STATUS | MSG_RESULT | WM_DEVICECHANGE => {
+                MSG_LOG | MSG_DISKS | MSG_STATUS | MSG_RESULT | MSG_UPDATE_CHECK | WM_DEVICECHANGE => {
                     (*std::ptr::addr_of_mut!((*app_ptr).pending)).push((msg, w, l));
                     return 0;
                 }
@@ -3765,6 +3946,14 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 }
                 0
             }
+            MSG_UPDATE_CHECK => {
+                let info = *Box::from_raw(l as *mut Option<UpdateInfo>);
+                if app.pending_update.is_none() {
+                    app.pending_update = info;
+                }
+                maybe_show_update(app);
+                0
+            }
             MSG_RESULT => {
                 let result = *Box::from_raw(l as *mut Result<(), String>);
                 // The drive just changed (or may have); Update
@@ -3787,6 +3976,7 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                     }
                 }
                 refresh_disks(app);
+                maybe_show_update(app);
                 0
             }
             WM_CLOSE => {
@@ -3943,6 +4133,7 @@ pub fn run() {
                 &fonts,
                 false,
                 1,
+                None,
             );
             fonts.delete();
             return;
@@ -4006,6 +4197,7 @@ pub fn run() {
             timeout_focused: false,
             pending: Vec::new(),
             pending_dpi: None,
+            pending_update: None,
         });
 
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
@@ -4079,6 +4271,7 @@ pub fn run() {
         app.log(&format!("Bootra {APP_VERSION} started."));
         app.log("Only USB drives are listed; internal disks are never touched.");
         refresh_disks(&mut app);
+        start_update_check(hwnd);
 
         let mut msg = Msg::default();
         loop {
