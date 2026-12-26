@@ -8,6 +8,7 @@
 use bootra::engine::{self, LogFn};
 use bootra::*;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 type Hwnd = *mut c_void;
@@ -35,6 +36,8 @@ const MSG_RESULT: u32 = WM_APP + 2;
 const MSG_DISKS: u32 = WM_APP + 3;
 const MSG_STATUS: u32 = WM_APP + 4;
 const MSG_UPDATE_CHECK: u32 = WM_APP + 5;
+const MSG_DL_PROGRESS: u32 = WM_APP + 6;
+const MSG_DL_DONE: u32 = WM_APP + 7;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
@@ -90,6 +93,7 @@ const ID_PREPARE: i32 = 109;
 const ID_UPDATE: i32 = 110;
 const ID_LOG: i32 = 111;
 const ID_ABOUT: i32 = 112;
+const ID_CANCEL_DL: i32 = 113;
 const ID_MODAL_OK: i32 = 201;
 const ID_MODAL_CANCEL: i32 = 202;
 const ID_MODAL_LINK: i32 = 203;
@@ -281,6 +285,7 @@ extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn CreateMutexW(attrs: *mut c_void, owner: i32, name: *const u16) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
     fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
     fn GlobalLock(mem: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(mem: *mut c_void) -> i32;
@@ -2406,7 +2411,9 @@ struct App {
     timeout_focused: bool,
     pending: Vec<(u32, usize, isize)>,
     pending_dpi: Option<u32>,
-    pending_update: Option<UpdateInfo>,
+    pending_update: Option<UpdateCheckOutcome>,
+    download_cancel: Arc<AtomicBool>,
+    download_pct: Option<u32>,
 }
 
 impl App {
@@ -2608,6 +2615,7 @@ fn layout(app: &App) {
     place(app.ctl(ID_PREPARE), x, 482, 288, 48);
     place(app.ctl(ID_UPDATE), x + 300, 482, w - 300, 48);
     place(app.ctl(ID_LOG), x, 554, w, 72);
+    place(app.ctl(ID_CANCEL_DL), x + 300, 482, w - 300, 48);
     unsafe { InvalidateRect(app.hwnd, std::ptr::null(), 1) };
 }
 
@@ -2813,7 +2821,9 @@ fn paint(app: &App) {
 
     // Thin progress track; animated segment while busy.
     fill(hdc, x, 542, w, 3, COL_LINE);
-    if app.busy {
+    if let Some(pct) = app.download_pct {
+        fill(hdc, x, 542, w * pct.min(100) as i32 / 100, 3, COL_ACCENT);
+    } else if app.busy {
         let seg = 120;
         let travel = w + seg;
         let pos = ((app.progress_tick * 8) as i32) % travel - seg;
@@ -2928,9 +2938,10 @@ extern "system" {
     fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
 }
 
-/// GET the GitHub latest-release JSON. Any failure (offline, DNS,
-/// HTTP error, oversize) returns None silently.
-fn fetch_latest_release() -> Option<UpdateInfo> {
+/// GET the GitHub latest-release JSON. Only called after the user
+/// picks "Update" at startup. Any failure (offline, DNS, HTTP
+/// error, oversize) is reported as Failed, never silently retried.
+fn fetch_latest_release() -> UpdateCheckOutcome {
     unsafe {
         let session = WinHttpOpen(
             wide(&format!("Bootra/{APP_VERSION}")).as_ptr(),
@@ -2940,13 +2951,13 @@ fn fetch_latest_release() -> Option<UpdateInfo> {
             0,
         );
         if session.is_null() {
-            return None;
+            return UpdateCheckOutcome::Failed;
         }
         let result = (|| {
             WinHttpSetTimeouts(session, 3000, 3000, 3000, 5000);
             let connect = WinHttpConnect(session, wide("api.github.com").as_ptr(), 443, 0);
             if connect.is_null() {
-                return None;
+                return UpdateCheckOutcome::Failed;
             }
             let request = WinHttpOpenRequest(
                 connect,
@@ -2959,7 +2970,7 @@ fn fetch_latest_release() -> Option<UpdateInfo> {
             );
             if request.is_null() {
                 WinHttpCloseHandle(connect);
-                return None;
+                return UpdateCheckOutcome::Failed;
             }
             let headers = wide("Accept: application/vnd.github+json\r\n");
             let mut body: Option<Vec<u8>> = None;
@@ -2992,13 +3003,8 @@ fn fetch_latest_release() -> Option<UpdateInfo> {
             }
             WinHttpCloseHandle(request);
             WinHttpCloseHandle(connect);
-            let text = String::from_utf8(body?).ok()?;
-            let info = parse_latest_release(&text)?;
-            if version_is_newer(&info.version, APP_VERSION) {
-                Some(info)
-            } else {
-                None
-            }
+            let text = body.and_then(|b| String::from_utf8(b).ok());
+            classify_latest_release(text.as_deref(), APP_VERSION)
         })();
         WinHttpCloseHandle(session);
         result
@@ -3008,11 +3014,134 @@ fn fetch_latest_release() -> Option<UpdateInfo> {
 fn start_update_check(hwnd: Hwnd) {
     let target = hwnd as usize;
     std::thread::spawn(move || {
-        let info = std::panic::catch_unwind(fetch_latest_release)
-            .unwrap_or(None);
-        if info.is_some() {
-            post_boxed(target, MSG_UPDATE_CHECK, info, false);
+        let outcome = std::panic::catch_unwind(fetch_latest_release)
+            .unwrap_or(UpdateCheckOutcome::Failed);
+        post_boxed(target, MSG_UPDATE_CHECK, outcome, false);
+    });
+}
+
+
+/// Download the update exe inside the app (never the browser).
+/// WinHTTP follows GitHub's redirect to its file host; the bytes
+/// are verified against size/SHA-256 before anything is replaced.
+fn download_exe(
+    info: &UpdateInfo,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u32),
+) -> Result<Vec<u8>, String> {
+    let rest = info
+        .url
+        .strip_prefix("https://github.com/")
+        .ok_or("Update address is not on github.com.")?;
+    let path = format!("/{rest}");
+    unsafe {
+        let session = WinHttpOpen(
+            wide(&format!("Bootra/{APP_VERSION}")).as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("Could not start the download.".into());
         }
+        let result = (|| {
+            WinHttpSetTimeouts(session, 5000, 5000, 5000, 15000);
+            let connect = WinHttpConnect(session, wide("github.com").as_ptr(), 443, 0);
+            if connect.is_null() {
+                return Err("Could not connect to GitHub.".into());
+            }
+            let request = WinHttpOpenRequest(
+                connect,
+                wide("GET").as_ptr(),
+                wide(&path).as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0x0080_0000, // WINHTTP_FLAG_SECURE
+            );
+            if request.is_null() {
+                WinHttpCloseHandle(connect);
+                return Err("Could not start the download.".into());
+            }
+            let mut outcome: Result<Vec<u8>, String> =
+                Err("Download failed. Check your internet connection.".into());
+            if WinHttpSendRequest(request, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) != 0
+                && WinHttpReceiveResponse(request, std::ptr::null_mut()) != 0
+            {
+                let mut status: u32 = 0;
+                let mut len: u32 = 4;
+                if WinHttpQueryHeaders(request, 19 | 0x2000_0000, std::ptr::null(), &mut status as *mut u32 as *mut c_void, &mut len, std::ptr::null_mut()) != 0
+                    && status == 200
+                {
+                    let mut data: Vec<u8> = Vec::new();
+                    let mut last_pct = 0u32;
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            outcome = Err("Download cancelled.".into());
+                            break;
+                        }
+                        let mut chunk = [0u8; 65536];
+                        let mut read: u32 = 0;
+                        if WinHttpReadData(request, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut read) == 0 {
+                            outcome = Err("Download failed. Check your internet connection.".into());
+                            break;
+                        }
+                        if read == 0 {
+                            outcome = Ok(data);
+                            break;
+                        }
+                        data.extend_from_slice(&chunk[..read as usize]);
+                        if data.len() > 64_000_000 {
+                            outcome = Err("Downloaded file is unexpectedly large.".into());
+                            break;
+                        }
+                        if info.size > 0 {
+                            let pct = (data.len() as u64 * 100 / info.size).min(100) as u32;
+                            if pct != last_pct {
+                                last_pct = pct;
+                                progress(pct);
+                            }
+                        }
+                    }
+                }
+            }
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connect);
+            outcome
+        })();
+        WinHttpCloseHandle(session);
+        result
+    }
+}
+
+fn start_self_update(app: &mut App, info: UpdateInfo) {
+    app.download_cancel.store(false, Ordering::Relaxed);
+    app.download_pct = Some(0);
+    app.set_busy(true);
+    unsafe { ShowWindow(app.ctl(ID_CANCEL_DL), SW_SHOW) };
+    invalidate_progress(app.hwnd);
+    let cancel = app.download_cancel.clone();
+    let target = app.hwnd as usize;
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let data = download_exe(&info, &cancel, &|pct| {
+                unsafe { PostMessageW(target as Hwnd, MSG_DL_PROGRESS, pct as Wparam, 0) };
+            })?;
+            verify_download(&info, &data)?;
+            let current = std::env::current_exe()
+                .map_err(|e| format!("Could not find the running Bootra: {e}"))?;
+            let staged = new_exe_path(&current);
+            std::fs::write(&staged, &data)
+                .map_err(|e| format!("Could not save the download next to Bootra: {e}"))?;
+            if let Err(e) = replace_exe(&current, &staged) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(e);
+            }
+            Ok(info.version.clone())
+        }))
+        .unwrap_or_else(|_| Err("The update failed unexpectedly.".to_string()));
+        post_boxed(target, MSG_DL_DONE, result, true);
     });
 }
 
@@ -3020,16 +3149,31 @@ fn maybe_show_update(app: &mut App) {
     if app.busy || app.modal_depth > 0 {
         return; // deferred; shown after the operation/modal ends
     }
-    if let Some(info) = app.pending_update.take() {
-        let body = format!(
-            "Bootra v{} is available (you have v{}).\n\nUpdate now? The download will open in your browser.",
-            info.version, APP_VERSION
-        );
-        let go = show_modal(app.hwnd, "Update available", &body, "Update", Some("Later"), &app.fonts);
-        drain_pending(app);
-        if go {
-            open_url(&info.url);
+    // The user already chose "Update" at startup, so a newer
+    // release goes straight to its download; otherwise say so.
+    match app.pending_update.take() {
+        Some(UpdateCheckOutcome::Newer(info)) => {
+            app.log(&format!(
+                "Bootra v{} is available (you have v{APP_VERSION}). Downloading...",
+                info.version
+            ));
+            start_self_update(app, info);
         }
+        Some(UpdateCheckOutcome::UpToDate) => {
+            message_box(
+                app,
+                &format!("Bootra is up to date (v{APP_VERSION})."),
+                "Bootra",
+            );
+        }
+        Some(UpdateCheckOutcome::Failed) => {
+            message_box(
+                app,
+                "Could not check for updates. Check your internet connection and try again next launch.",
+                "Bootra",
+            );
+        }
+        None => {}
     }
 }
 
@@ -3644,6 +3788,10 @@ fn on_command(app: &mut App, id: i32, code: u32) {
             app.refresh_action_state();
             request_status(app);
         }
+        (ID_CANCEL_DL, BN_CLICKED) => {
+            app.download_cancel.store(true, Ordering::Relaxed);
+            app.log("Cancelling download...");
+        }
         (ID_PREPARE, BN_CLICKED) => start_operation(app, false),
         (ID_UPDATE, BN_CLICKED) => start_operation(app, true),
         (ID_ABOUT, BN_CLICKED) => {
@@ -3764,7 +3912,7 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
         // of handling them re-entrantly under the modal.
         if std::ptr::addr_of!((*app_ptr).modal_depth).read() > 0 {
             match msg {
-                MSG_LOG | MSG_DISKS | MSG_STATUS | MSG_RESULT | MSG_UPDATE_CHECK | WM_DEVICECHANGE => {
+                MSG_LOG | MSG_DISKS | MSG_STATUS | MSG_RESULT | MSG_UPDATE_CHECK | MSG_DL_PROGRESS | MSG_DL_DONE | WM_DEVICECHANGE => {
                     (*std::ptr::addr_of_mut!((*app_ptr).pending)).push((msg, w, l));
                     return 0;
                 }
@@ -3947,11 +4095,37 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 0
             }
             MSG_UPDATE_CHECK => {
-                let info = *Box::from_raw(l as *mut Option<UpdateInfo>);
+                let outcome = *Box::from_raw(l as *mut UpdateCheckOutcome);
                 if app.pending_update.is_none() {
-                    app.pending_update = info;
+                    app.pending_update = Some(outcome);
                 }
                 maybe_show_update(app);
+                0
+            }
+            MSG_DL_PROGRESS => {
+                app.download_pct = Some(w as u32);
+                invalidate_progress(hwnd);
+                0
+            }
+            MSG_DL_DONE => {
+                let result = *Box::from_raw(l as *mut Result<String, String>);
+                app.download_pct = None;
+                ShowWindow(app.ctl(ID_CANCEL_DL), 0); // SW_HIDE
+                app.set_busy(false);
+                match result {
+                    Ok(version) => {
+                        app.log(&format!("Updated to Bootra v{version}. Restarting..."));
+                        // Relaunch the new exe; it waits for this
+                        // copy's single-instance mutex to clear.
+                        engine::relaunch_self();
+                        DestroyWindow(hwnd);
+                    }
+                    Err(e) => {
+                        app.log(&format!("Update: {e}"));
+                        message_box(app, &e, "Bootra update");
+                        maybe_show_update(app);
+                    }
+                }
                 0
             }
             MSG_RESULT => {
@@ -4087,6 +4261,17 @@ fn create_controls(app: &App) -> bool {
         f.button_small,
     );
     mk(parent, "BootraLog", "", WS_TABSTOP, ID_LOG, f.mono);
+    // Shown only while a self-update download runs (over the
+    // Update button's place); hidden the rest of the time.
+    mk(
+        parent,
+        "BootraButton",
+        "Cancel download",
+        WS_TABSTOP,
+        ID_CANCEL_DL,
+        f.button_small,
+    );
+    unsafe { ShowWindow(app.ctl(ID_CANCEL_DL), 0) }; // SW_HIDE
     unsafe {
         SendMessageW(app.ctl(ID_TIMEOUT), EM_SETLIMITTEXT, 3, 0);
     }
@@ -4110,14 +4295,33 @@ fn create_controls(app: &App) -> bool {
 
 pub fn run() {
     unsafe {
+        // Remove the previous version left by a self-update.
+        if let Ok(exe) = std::env::current_exe() {
+            cleanup_old_exe(&exe);
+        }
         // Single instance: two elevated copies must never operate on
-        // the same drive at once.
-        let mutex = CreateMutexW(
-            std::ptr::null_mut(),
-            0,
-            wide("Local\\BootraSingleInstance").as_ptr(),
-        );
-        let mutex_err = GetLastError();
+        // the same drive at once. After a self-update relaunch the
+        // old copy may still be exiting, so wait briefly for it.
+        let relaunched = std::env::args().any(|a| a == "--bootra-updated");
+        let mut mutex = std::ptr::null_mut();
+        let mut mutex_err = 0;
+        for attempt in 0..50 {
+            mutex = CreateMutexW(
+                std::ptr::null_mut(),
+                0,
+                wide("Local\\BootraSingleInstance").as_ptr(),
+            );
+            mutex_err = GetLastError();
+            let taken = (!mutex.is_null() && mutex_err == 183)
+                || (mutex.is_null() && mutex_err == 5);
+            if !taken || !relaunched || attempt == 49 {
+                break;
+            }
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         // 183 = ERROR_ALREADY_EXISTS; a NULL handle with
         // 5 = ERROR_ACCESS_DENIED means another (e.g. elevated)
         // instance owns the mutex. Both mean already running.
@@ -4198,6 +4402,8 @@ pub fn run() {
             pending: Vec::new(),
             pending_dpi: None,
             pending_update: None,
+            download_cancel: Arc::new(AtomicBool::new(false)),
+            download_pct: None,
         });
 
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
@@ -4271,7 +4477,22 @@ pub fn run() {
         app.log(&format!("Bootra {APP_VERSION} started."));
         app.log("Only USB drives are listed; internal disks are never touched.");
         refresh_disks(&mut app);
-        start_update_check(hwnd);
+        // Ask first, every launch: "Update" checks GitHub and opens
+        // the download if a newer version exists; "Not now" means
+        // no network connection at all.
+        let update = show_modal(
+            hwnd,
+            "Update Bootra?",
+            "Check GitHub for a newer Bootra version and update if one is available?",
+            "Update",
+            Some("Not now"),
+            &app.fonts,
+        );
+        drain_pending(&mut app);
+        if update {
+            app.log("Checking GitHub for a newer version...");
+            start_update_check(hwnd);
+        }
 
         let mut msg = Msg::default();
         loop {

@@ -12,7 +12,7 @@ pub mod json;
 pub mod sha256;
 
 pub const APP_NAME: &str = "Bootra";
-pub const APP_VERSION: &str = "0.7.7";
+pub const APP_VERSION: &str = "0.7.9";
 /// Internal label of the hidden FAT32 boot partition (SECOND on disk
 /// since v0.6.1, no drive letter after prepare, so Explorer shows one
 /// drive only). Data is first: Windows 7 mounts only the first
@@ -1534,6 +1534,197 @@ pub const EFI_BOOT_FILES: [&str; 4] = [
 ];
 
 // ============================================================================
+// Update check (GitHub latest release)
+// ============================================================================
+
+pub const GITHUB_URL: &str = "https://github.com/kiaashkan/Bootra";
+
+/// Parse "v1.2.3" / "1.2" into numeric components; None on junk.
+pub fn parse_version(s: &str) -> Option<Vec<u64>> {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in s.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        out.push(part.parse::<u64>().ok()?);
+    }
+    Some(out)
+}
+
+/// True when `latest` is strictly newer than `current`.
+pub fn version_is_newer(latest: &str, current: &str) -> bool {
+    let (Some(a), Some(b)) = (parse_version(latest), parse_version(current)) else {
+        return false;
+    };
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub url: String,
+    /// Asset size from the GitHub API (0 when unknown).
+    pub size: u64,
+    /// Asset SHA-256 from the GitHub API digest, when provided.
+    pub sha256: Option<String>,
+}
+
+/// Extract tag + download URL from a GitHub "latest release" JSON
+/// body. Prefers the direct .exe asset, falls back to the release
+/// page. Only https://github.com/ URLs are accepted.
+pub fn parse_latest_release(body: &str) -> Option<UpdateInfo> {
+    let v = json::parse(body).ok()?;
+    let tag = v.get("tag_name")?.as_str()?;
+    parse_version(tag)?;
+    let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let mut url = String::new();
+    let mut size: u64 = 0;
+    let mut sha256: Option<String> = None;
+    if let Some(assets) = v.get("assets").and_then(|a| a.as_arr()) {
+        for asset in assets {
+            let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if name.to_ascii_lowercase().ends_with(".exe") {
+                if let Some(dl) = asset.get("browser_download_url").and_then(|u| u.as_str()) {
+                    url = dl.to_string();
+                    size = asset
+                        .get("size")
+                        .and_then(|n| n.as_i64())
+                        .filter(|n| *n > 0)
+                        .unwrap_or(0) as u64;
+                    sha256 = asset
+                        .get("digest")
+                        .and_then(|d| d.as_str())
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map(|h| h.to_ascii_lowercase());
+                    break;
+                }
+            }
+        }
+    }
+    // In-app update needs a real exe asset on github.com; without
+    // one there is nothing safe to download.
+    if !url.starts_with("https://github.com/") {
+        return None;
+    }
+    Some(UpdateInfo { version, url, size, sha256 })
+}
+
+/// Result of a user-approved update check. The check only ever
+/// runs after the user picks "Update" at startup; "Not now" means
+/// no network connection at all.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateCheckOutcome {
+    Newer(UpdateInfo),
+    UpToDate,
+    /// Offline, timeout, or an unreadable response.
+    Failed,
+}
+
+pub fn classify_latest_release(body: Option<&str>, current: &str) -> UpdateCheckOutcome {
+    let Some(info) = body.and_then(parse_latest_release) else {
+        return UpdateCheckOutcome::Failed;
+    };
+    if version_is_newer(&info.version, current) {
+        UpdateCheckOutcome::Newer(info)
+    } else {
+        UpdateCheckOutcome::UpToDate
+    }
+}
+
+/// Verify a downloaded update before it replaces anything: exact
+/// size when known, SHA-256 when GitHub provided a digest, and a
+/// plausible exe size either way.
+pub fn verify_download(info: &UpdateInfo, data: &[u8]) -> Result<(), String> {
+    if data.len() < 1_000_000 {
+        return Err("The downloaded file is too small to be Bootra.".into());
+    }
+    if info.size > 0 && data.len() as u64 != info.size {
+        return Err(format!(
+            "Download incomplete: {} of {} bytes.",
+            data.len(),
+            info.size
+        ));
+    }
+    if let Some(expected) = &info.sha256 {
+        if &sha256::sha256_hex(data) != expected {
+            return Err("Downloaded file failed its SHA-256 check.".into());
+        }
+    }
+    if !data.starts_with(b"MZ") {
+        return Err("Downloaded file is not a Windows program.".into());
+    }
+    Ok(())
+}
+
+pub fn old_exe_path(current: &std::path::Path) -> std::path::PathBuf {
+    let mut name = current.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    current.with_file_name(name)
+}
+
+pub fn new_exe_path(current: &std::path::Path) -> std::path::PathBuf {
+    let mut name = current.file_name().unwrap_or_default().to_os_string();
+    name.push(".new");
+    current.with_file_name(name)
+}
+
+/// Swap the running exe for the verified download: current ->
+/// .old, download -> current. On any failure the old exe is put
+/// back, so the user is never left without a working Bootra.
+/// Returns the .old path (cleaned up on next start).
+pub fn replace_exe(
+    current: &std::path::Path,
+    downloaded: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let old = old_exe_path(current);
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(current, &old)
+        .map_err(|e| format!("Could not move the current Bootra aside: {e}"))?;
+    if let Err(e) = std::fs::rename(downloaded, current) {
+        // Roll back: the old version goes back into place.
+        let _ = std::fs::rename(&old, current);
+        return Err(format!("Could not install the new Bootra: {e}"));
+    }
+    Ok(old)
+}
+
+/// Remove the previous version left by a self-update. Best
+/// effort: a still-running old copy may hold it briefly.
+pub fn cleanup_old_exe(current: &std::path::Path) {
+    let _ = std::fs::remove_file(old_exe_path(current));
+    let _ = std::fs::remove_file(new_exe_path(current));
+}
+
+// ============================================================================
+// About dialog (compact; details live on the project page)
+// ============================================================================
+
+pub fn about_text() -> String {
+    format!(
+        "Bootra v{APP_VERSION}\n\n\
+         Prepare a USB drive once, copy your Windows ISO files onto it,\n\
+         and boot them from a menu.\n\n\
+         Created by KiA Ashkan, with Muse.\n\n\
+         Project: github.com/kiaashkan/Bootra\n\
+         Third-party licenses: see the project page."
+    )
+}
+
+// ============================================================================
 // Licenses for bundled components
 // ============================================================================
 
@@ -1542,6 +1733,8 @@ pub fn licenses_text() -> String {
         "Bootra {APP_VERSION}\n\n\
          Bootra prepares a USB drive for booting Windows ISO files that you\n\
          copy onto it yourself. Secure Boot must be off in the PC BIOS.\n\n\
+         Project and updates: {GITHUB_URL}\n\
+         Built by KiA Ashkan, with the help of Muse.\n\n\
          Bundled open-source components (written to the USB boot partition):\n\
          - GRUB 2.12 (boot menu) - GNU GPL v3 or later\n\
          - wimboot 2.9.0 with EFI LoadFile2 initrd patch (boots boot.wim) - GNU GPL v2\n\

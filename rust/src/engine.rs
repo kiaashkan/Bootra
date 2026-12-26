@@ -39,6 +39,7 @@ mod imp {
     pub fn update_boot_files(_s: &DiskSnapshot, _set: &Settings, _log: Log) -> Result<(), String> {
         unsupported()
     }
+    pub fn relaunch_self() {}
 }
 
 #[cfg(windows)]
@@ -82,6 +83,14 @@ mod imp {
             cmd.current_dir(&sysdir);
         }
         cmd
+    }
+
+    /// Relaunch Bootra itself after a self-update swap, through
+    /// the same hidden spawn path as every other child.
+    pub fn relaunch_self() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = hidden_command(&exe).arg("--bootra-updated").spawn();
+        }
     }
 
     // Embedded boot components (see README for sources and licenses).
@@ -2417,4 +2426,4 @@ switch ($Mode) {
         }
     }
 }
-pub use imp::{device_status, list_usb_disks, prepare, probe_bootra, update_boot_files};
+pub use imp::{device_status, list_usb_disks, prepare, probe_bootra, relaunch_self, update_boot_files};
