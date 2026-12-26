@@ -146,7 +146,7 @@ fn defaults_are_safe() {
     assert_eq!(s.timeout_sec, 10);
     assert_eq!(s.partition_style, PartitionStyle::Mbr);
     assert_eq!(s.boot_mode, BootMode::Both);
-    assert_eq!(APP_VERSION, "0.7.7");
+    assert_eq!(APP_VERSION, "0.7.9");
 }
 
 #[test]
@@ -813,8 +813,14 @@ fn no_visible_console_children() {
     for file in ["src/engine.rs", "src/gui.rs", "src/main.rs", "src/lib.rs"] {
         let text = std::fs::read_to_string(root.join(file)).unwrap();
         total += text.matches("Command::new").count();
-        for banned in ["ShellExecute", "WinExec", "CreateProcess"] {
+        for banned in ["WinExec", "CreateProcess"] {
             assert!(!text.contains(banned), "{banned} in {file}");
+        }
+        // ShellExecuteW is allowed only in gui.rs open_url, which
+        // refuses anything but https://github.com/ URLs (browser
+        // link, never a console child).
+        if file != "src/gui.rs" {
+            assert!(!text.contains("ShellExecute"), "ShellExecute in {file}");
         }
     }
     assert_eq!(total, 1, "only hidden_command may spawn processes");
@@ -823,6 +829,10 @@ fn no_visible_console_children() {
     assert!(engine.contains(".creation_flags(CREATE_NO_WINDOW)"));
     assert!(engine.contains("hidden_command(&ps_path)"));
     assert!(engine.contains("hidden_command(&bcdedit)"));
+    let gui = std::fs::read_to_string(root.join("src/gui.rs")).unwrap();
+    // Declaration + the one call in open_url.
+    assert_eq!(gui.matches("ShellExecuteW(").count(), 2);
+    assert!(gui.contains("starts_with(\"https://github.com/\")"));
 }
 
 #[test]
@@ -1447,4 +1457,97 @@ fn v077_audit_high_fixes() {
     // directly instead of hashing both sides.
     assert!(engine.contains("if actual != expected {"));
     assert!(!engine.contains("sha256(&expected)"));
+}
+
+#[test]
+fn update_check_version_compare_and_parse() {
+    assert!(version_is_newer("0.7.9", "0.7.8"));
+    assert!(version_is_newer("v0.8.0", "0.7.8"));
+    assert!(version_is_newer("1.0", "0.7.8"));
+    assert!(!version_is_newer("0.7.8", "0.7.8"));
+    assert!(!version_is_newer("0.7.7", "0.7.8"));
+    assert!(!version_is_newer("junk", "0.7.8"));
+    assert!(!version_is_newer("0.7.9-beta", "0.7.8"));
+    let body = r#"{"tag_name":"v0.8.0","html_url":"https://github.com/kiaashkan/Bootra/releases/tag/v0.8.0","assets":[{"name":"bootra-source.tar.gz","browser_download_url":"https://github.com/kiaashkan/Bootra/releases/download/v0.8.0/src.tar.gz"},{"name":"Bootra-v0.8.0.exe","browser_download_url":"https://github.com/kiaashkan/Bootra/releases/download/v0.8.0/Bootra-v0.8.0.exe"}]}"#;
+    let info = parse_latest_release(body).unwrap();
+    assert_eq!(info.version, "0.8.0");
+    assert!(info.url.ends_with("Bootra-v0.8.0.exe"));
+    // No exe asset (or a foreign one): nothing safe to download.
+    assert!(parse_latest_release(r#"{"tag_name":"v0.8.0","html_url":"https://evil.example/x","assets":[]}"#).is_none());
+    assert!(parse_latest_release(r#"{"tag_name":"v0.8.0","assets":[{"name":"Bootra.exe","browser_download_url":"https://evil.example/Bootra.exe"}]}"#).is_none());
+    // User-approved check outcomes: newer / up to date / failed.
+    assert!(matches!(
+        classify_latest_release(Some(body), "0.7.9"),
+        UpdateCheckOutcome::Newer(_)
+    ));
+    assert_eq!(
+        classify_latest_release(Some(body), "0.8.0"),
+        UpdateCheckOutcome::UpToDate
+    );
+    assert_eq!(
+        classify_latest_release(Some(body), "0.9.0"),
+        UpdateCheckOutcome::UpToDate
+    );
+    assert_eq!(classify_latest_release(None, "0.7.9"), UpdateCheckOutcome::Failed);
+    assert_eq!(
+        classify_latest_release(Some("not json"), "0.7.9"),
+        UpdateCheckOutcome::Failed
+    );
+    assert!(parse_latest_release("{}").is_none());
+    assert!(parse_latest_release("not json").is_none());
+    assert!(licenses_text().contains(GITHUB_URL));
+    assert!(licenses_text().contains("Built by KiA Ashkan, with the help of Muse"));
+    // About stays compact: short description, creator credit, project
+    // link; the component/license wall lives on GitHub, not here.
+    let about = about_text();
+    assert!(about.contains(&format!("Bootra v{APP_VERSION}")));
+    assert!(about.contains("copy your Windows ISO files"));
+    assert!(about.contains("Created by KiA Ashkan, with Muse"));
+    assert!(about.contains("github.com/kiaashkan/Bootra"));
+    assert!(!about.contains("GRUB"));
+    assert!(about.lines().count() <= 10);
+}
+
+
+#[test]
+fn self_update_verify_and_replace_with_rollback() {
+    // Size + digest from the GitHub API are parsed and enforced.
+    let mut data = vec![0u8; 1_100_000];
+    data[0] = b'M';
+    data[1] = b'Z';
+    let digest = sha256_hex(&data);
+    let body = format!(
+        r#"{{"tag_name":"v0.8.0","assets":[{{"name":"Bootra-v0.8.0.exe","browser_download_url":"https://github.com/kiaashkan/Bootra/releases/download/v0.8.0/Bootra-v0.8.0.exe","size":{},"digest":"sha256:{}"}}]}}"#,
+        data.len(),
+        digest
+    );
+    let info = parse_latest_release(&body).unwrap();
+    assert_eq!(info.size, data.len() as u64);
+    assert_eq!(info.sha256.as_deref(), Some(digest.as_str()));
+    assert!(verify_download(&info, &data).is_ok());
+    assert!(verify_download(&info, &data[..data.len() - 1]).is_err());
+    let mut corrupt = data.clone();
+    corrupt[100] ^= 0xFF;
+    assert!(verify_download(&info, &corrupt).is_err());
+    assert!(verify_download(&info, b"MZ tiny").is_err());
+
+    // Replace: current -> .old, download -> current; cleanup works.
+    let dir = std::env::temp_dir().join(format!("bootra-selfupdate-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let current = dir.join("Bootra.exe");
+    let downloaded = new_exe_path(&current);
+    std::fs::write(&current, b"old").unwrap();
+    std::fs::write(&downloaded, b"new").unwrap();
+    let old = replace_exe(&current, &downloaded).unwrap();
+    assert_eq!(std::fs::read(&current).unwrap(), b"new");
+    assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    cleanup_old_exe(&current);
+    assert!(!old.exists());
+
+    // Rollback: download missing -> old exe restored, error shown.
+    let missing = dir.join("Bootra.exe.new");
+    assert!(replace_exe(&current, &missing).is_err());
+    assert_eq!(std::fs::read(&current).unwrap(), b"new");
+    let _ = std::fs::remove_dir_all(&dir);
 }
