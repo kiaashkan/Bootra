@@ -24,8 +24,6 @@ Legacy BIOS). Windows 7 is handled architecturally (see below) but
 its end-to-end hardware retest is still pending - see Status and
 COMPATIBILITY.md for the full matrix.
 
-**Host requirement: Windows 8.1 or later** (64-bit) to run Bootra.exe itself - it uses the Windows Storage cmdlets, which need Windows 8+. Windows 7, 8 and early Windows 10 (before 1607) are not supported as the host; that is about the PC preparing the drive, not about installing Windows 7 from it.
-
 ## How to use
 
 1. Run `Bootra.exe` (portable, no installer; it asks for administrator
@@ -117,7 +115,7 @@ this, so Bootra is built around preventing it:
 - Windows 7: any USB port works by design (x64; the 32-bit
   xHCI package is incomplete upstream - its INF also references
   xhcihlpr.sys, which is not bundled - so Win7 x86 on a USB 3.0
-  port is unproven; the helper stages the driver into the installed Windows only when drvload actually loaded it, so the incomplete 32-bit package is never staged). Windows 7 PE has no
+  port is unproven). Windows 7 PE has no
   USB 3.0 (xHCI) driver, so the helper loads a bundled generic
   xHCI driver (xHCI98, GPL) before looking for the drive, stages
   it into the installed Windows, and - on 64-bit, where that
@@ -166,24 +164,8 @@ your own ISO at boot time.
 
 ## Status
 
-- v0.7.7 - audit High fixes: Bootra.exe now loads on Windows 8.1 and early Windows 10 (DPI functions resolved dynamically); custom controls post WM_COMMAND instead of sending; WinPE helper stages xHCI only when drvload loaded it; failed cwd move hides boot partition again; boot-file verification compares bytes directly. Update suffices.
-- v0.7.6 - security fixes: GRUB probes boot disk first; ImDisk only from embedded copy; hidden folders locked to administrators; elevated processes fixed system-only environment. Update suffices.
-
-- v0.7.5: security review fixes.
-
-v0.7.4. Proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legacy mode (Lenovo G580). Secure Boot must be off. Test on a spare flash drive first. Full matrix: COMPATIBILITY.md.
+v0.7.8. Proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legacy mode (Lenovo G580). Secure Boot must be off. Test on a spare flash drive first. Full matrix: COMPATIBILITY.md.
 
 ---
 
 Built by KiA Ashkan, with the help of Muse.
-
-## ❤️ Support Bootra
-
-Bootra is free. If it helps you and you'd like to support its development, you can donate here:
-
-- **Coin:** GRAM
-- **Network:** TON — please send **only GRAM on the TON network** to this address. Sending a different coin, or using a different network, will lose the funds.
-
-```
-UQB6Wphj-CHN1kSwU5fzgMUval6SdJljEhX-52q5qP-yKbTg
-```
