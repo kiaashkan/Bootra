@@ -164,7 +164,7 @@ your own ISO at boot time.
 
 ## Status
 
-v0.7.8. Proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legacy mode (Lenovo G580). Secure Boot must be off. Test on a spare flash drive first. Full matrix: COMPATIBILITY.md.
+v0.7.9. Proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legacy mode (Lenovo G580). Secure Boot must be off. Test on a spare flash drive first. On startup Bootra asks before checking GitHub for a newer version and can download and install it in-app. Full matrix: COMPATIBILITY.md.
 
 ---
 
