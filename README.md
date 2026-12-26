@@ -1,11 +1,15 @@
 # Bootra
 
-**Prepare a USB drive. Copy ISO files onto it. Boot and install.**
+**Two modes: Multi and Single. One portable app.**
 
-Bootra prepares a flash drive for booting once. After that you simply copy
-your `.iso` files onto the drive in Explorer - there is no ISO
-selection inside the app. At boot, a menu lists the ISO files on the drive
-and boots the one you pick. Each ISO is inspected by its contents at
+**Multi** prepares a flash drive for booting once. After that you simply copy
+your `.iso` files onto the drive in Explorer. At boot, a menu lists the ISO
+files on the drive and boots the one you pick.
+
+**Single** works like Rufus: select one ISO inside the app and Bootra writes
+it to the drive as a single partition - the ISO's files are extracted onto
+the drive and it boots that Windows directly, with no menu. The two tabs
+are fully independent; each keeps its own drive selection and settings. Each ISO is inspected by its contents at
 boot-menu time and routed automatically - there is no per-app support
 list to maintain:
 
@@ -24,7 +28,7 @@ Legacy BIOS). Windows 7 is handled architecturally (see below) but
 its end-to-end hardware retest is still pending - see Status and
 COMPATIBILITY.md for the full matrix.
 
-## How to use
+## How to use (Multi)
 
 1. Run `Bootra.exe` (portable, no installer; it asks for administrator
    rights, which formatting a USB drive requires).
@@ -35,6 +39,14 @@ COMPATIBILITY.md for the full matrix.
    **BOOTRA** drive - the root folder or any folder on it (nested
    up to five folders deep); the boot menu finds them all.
 4. Boot the PC from the USB drive and pick an ISO in the menu.
+
+## How to use (Single)
+
+1. Open the **Single** tab and click **Select ISO**.
+2. Select the USB drive and click **Write**. Everything on the drive is
+   erased; the drive becomes one FAT32 partition (an install image over
+   4 GB is split automatically so it fits).
+3. Boot the PC from the USB drive; Windows Setup starts directly.
 
 **Secure Boot must be off in the PC BIOS.** The boot menu is GRUB, which
 Microsoft does not sign; with Secure Boot on, most PCs will refuse it.
@@ -95,7 +107,8 @@ this, so Bootra is built around preventing it:
   and serial and warns that everything will be erased.
 - Legacy boot code is written only to the identity-verified USB disk,
   preserving its partition table.
-- Any failed step stops the operation and is recorded in `Bootra.log`.
+- Any failed step stops the operation; the live log inside the app shows
+  exactly what happened and can be copied with one click.
 
 ## Notes
 
@@ -164,7 +177,7 @@ your own ISO at boot time.
 
 ## Status
 
-v0.7.9. Proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legacy mode (Lenovo G580). Secure Boot must be off. Test on a spare flash drive first. On startup Bootra asks before checking GitHub for a newer version and can download and install it in-app. Full matrix: COMPATIBILITY.md.
+v0.8.0 adds the Single mode tab. Multi proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legacy mode (Lenovo G580). Secure Boot must be off. Test on a spare flash drive first. On startup Bootra asks before checking GitHub for a newer version and can download and install it in-app. Full matrix: COMPATIBILITY.md.
 
 ---
 
