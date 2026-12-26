@@ -1,6 +1,6 @@
 [package]
 name = "bootra"
-version = "0.7.8"
+version = "0.7.9"
 edition = "2021"
 description = "Prepare a USB drive, copy Windows ISO files onto it, boot and install."
 
