@@ -187,3 +187,9 @@ your own ISO at boot time.
 v0.8.0 adds two fully independent modes (Multi and Single), Secure Boot support in Multi, an in-app log, and a clear message when an ISO's architecture cannot boot on the PC's UEFI. Both modes are proven on real hardware. Full matrix: COMPATIBILITY.md. Test on a spare flash drive first.
 
 Built by KiA Ashkan, with the help of Muse.
+
+## ❤️ Support Bootra
+
+If Bootra helped you, you can support its development with GRAM (TON network only — a different coin or network will lose the funds):
+
+`UQB6Wphj-CHN1kSwU5fzgMUval6SdJljEhX-52q5qP-yKbTg`
