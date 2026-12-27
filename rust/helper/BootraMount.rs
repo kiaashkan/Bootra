@@ -1886,7 +1886,10 @@ mod imp {
             if boot.is_none() && file_exists(&path_join(root, "bootra\\grub.cfg")) {
                 boot = Some(root.dup());
             }
-            if data.is_none() && file_exists(&path_join(root, "BootraCopyMode.txt")) {
+            if data.is_none()
+                && (file_exists(&path_join(root, "BootraCopyMode.txt"))
+                    || file_exists(&path_join(root, "BootraSingle.txt")))
+            {
                 data = Some(root.dup());
             }
             boot.is_none() || data.is_none()
@@ -2372,6 +2375,77 @@ mod imp {
                 boot.as_ref()
                     .and_then(|b| read_file(&path_join(b, "boot\\grub\\grubenv")))
             });
+        // Single mode (v0.8.0): ISO files were extracted onto the
+        // data partition; Bootra.env carries single=1. Launch
+        // setup.exe from the extracted files - no ISO to mount.
+        let single = env_bytes.as_ref().map(|b| {
+            let mut yes = false;
+            for_each_line(b.as_slice(), |line| {
+                if trim_ascii(line) == b"single=1" {
+                    yes = true;
+                    return false;
+                }
+                true
+            });
+            yes
+        }).unwrap_or(false);
+        if single {
+            let (_arch, arch_dir) = arch();
+            if win11_bypass_enabled() {
+                apply_win11_bypass();
+            }
+            let check_single = |root: &WBuf| -> Option<WBuf> {
+                let mut arch_setup = WBuf::with_cap(256);
+                arch_setup.push_str(arch_dir);
+                arch_setup.push_str("\\setup.exe");
+                let candidates = [
+                    join_wide(root, &arch_setup),
+                    path_join(root, "setup.exe"),
+                    path_join(root, "sources\\setup.exe"),
+                ];
+                let setup = candidates.into_iter().find(|c| file_exists(c))?;
+                let mut install_ok = false;
+                for rel in [
+                    "sources\\install.wim", "sources\\install.esd", "sources\\install.swm",
+                    "x64\\sources\\install.wim", "x64\\sources\\install.esd", "x64\\sources\\install.swm",
+                    "x86\\sources\\install.wim", "x86\\sources\\install.esd", "x86\\sources\\install.swm",
+                ] {
+                    if file_exists(&path_join(root, rel)) {
+                        install_ok = true;
+                        break;
+                    }
+                }
+                if install_ok { Some(setup) } else { None }
+            };
+            if file_exists(&path_join(&data, "BootraSingle.txt")) {
+                if let Some(setup) = check_single(&data) {
+                    return Ok((setup, unattend));
+                }
+            }
+            // Rescan specifically for BootraSingle.txt so a Multi drive
+            // at an earlier drive letter cannot shadow a Single Win7 drive.
+            let mut single_match: Option<WBuf> = None;
+            for_each_volume_root(|root| {
+                if file_exists(&path_join(root, "BootraSingle.txt"))
+                    && check_single(root).is_some()
+                {
+                    single_match = Some(root.dup());
+                    return false;
+                }
+                true
+            });
+            if let Some(root) = single_match {
+                let root = assign_letter_if_needed(root);
+                if let Some(setup) = check_single(&root) {
+                    return Ok((setup, unattend));
+                }
+            }
+            let mut message = msg_buf();
+            message.push_str("Stage: verify extracted Windows files.\r\n");
+            message.push_str("setup.exe or the install image (sources\\install.wim/esd/swm) was not found on the BOOTRA drive. Write the drive again with Bootra Single mode.");
+            message.push_buf(&volumes_diagnostic());
+            return Err(message);
+        }
         let mut iso_rel = WBuf::with_cap(32768);
         let mut found = false;
         if let Some(grubenv) = &env_bytes {
@@ -2478,7 +2552,7 @@ mod imp {
                 message.push_str("The ISO is mounted as ");
                 message.push_char(letter);
                 message.push_str(
-                    ": but its install image (sources\\install.wim/esd/swm)                      is not readable there.",
+                    ": but its install image (sources\\install.wim/esd/swm) is not readable there.",
                 );
                 return Err(message);
             }
@@ -2523,14 +2597,17 @@ mod imp {
                     }
                 }
             }
-            Err(_) => match mount_iso_imdisk(&iso_full) {
+            Err(native_err) => match mount_iso_imdisk(&iso_full) {
                 Ok(letter) => letter,
                 Err(e) => {
                     let mut message = msg_buf();
                     message.push_str(
                         "Stage: mount ISO.\r\nCould not mount the ISO file.\r\n\
-                         The ISO may be damaged, or this Windows PE is too old.\r\n\r\n",
+                         The ISO may be damaged, or this Windows PE is too old.\r\n\r\n\
+                         Native mount error: ",
                     );
+                    message.push_buf(&native_err);
+                    message.push_str("\r\n\r\n");
                     message.push_buf(&e);
                     return Err(message);
                 }
@@ -2545,7 +2622,7 @@ mod imp {
             message.push_str("The ISO is mounted as ");
             message.push_char(letter);
             message.push_str(
-                ": but its install image (sources\\install.wim/esd/swm)                  is not readable there. Windows Setup would fail                  after its first screen. The ISO may be damaged, or                  Windows PE lost the USB drive.",
+                ": but its install image (sources\\install.wim/esd/swm) is not readable there. Windows Setup would fail after its first screen. The ISO may be damaged, or Windows PE lost the USB drive.",
             );
             return Err(message);
         }
