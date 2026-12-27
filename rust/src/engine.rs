@@ -16,6 +16,8 @@
 use crate::*;
 
 pub type LogFn = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+/// Real Single Write progress, 0..=100 (100 only after verify).
+pub type ProgressFn = std::sync::Arc<dyn Fn(u32, u32) + Send + Sync>;
 pub type Log<'a> = &'a LogFn;
 
 #[cfg(not(windows))]
@@ -34,6 +36,9 @@ mod imp {
         BootraProbe::Unavailable
     }
     pub fn prepare(_s: &DiskSnapshot, _set: &Settings, _log: Log) -> Result<(), String> {
+        unsupported()
+    }
+    pub fn prepare_single(_s: &DiskSnapshot, _set: &Settings, _iso: &str, _log: Log, _progress: &ProgressFn, _cancel: &CancelFlag) -> Result<(), String> {
         unsupported()
     }
     pub fn update_boot_files(_s: &DiskSnapshot, _set: &Settings, _log: Log) -> Result<(), String> {
@@ -82,6 +87,18 @@ mod imp {
             }
             cmd.current_dir(&sysdir);
         }
+        // PowerShell/Storage expect a user profile in the
+        // environment; supply the real one from the process
+        // token (never inherited, so it cannot be crafted).
+        if let Some(profile) = raw::user_profile_directory() {
+            cmd.env("USERPROFILE", &profile);
+            cmd.env("APPDATA", format!("{profile}\\AppData\\Roaming"));
+            cmd.env("LOCALAPPDATA", format!("{profile}\\AppData\\Local"));
+            if profile.len() >= 2 && profile.as_bytes()[1] == b':' {
+                cmd.env("HOMEDRIVE", &profile[..2]);
+                cmd.env("HOMEPATH", &profile[2..]);
+            }
+        }
         cmd
     }
 
@@ -96,6 +113,7 @@ mod imp {
     // Embedded boot components (see README for sources and licenses).
     const SHIM_X64: &[u8] = include_bytes!("../assets/shimx64.efi");
     const MM_X64: &[u8] = include_bytes!("../assets/mmx64.efi");
+    const BOOTRA_CER: &[u8] = include_bytes!("../assets/bootra.cer");
     const GRUB_X64: &[u8] = include_bytes!("../assets/grubx64.efi");
     const GRUB_IA32: &[u8] = include_bytes!("../assets/grubia32.efi");
     const GRUB_BOOT_IMG: &[u8] = include_bytes!("../assets/boot.img");
@@ -129,9 +147,48 @@ mod imp {
     const PS_HELPER: &str = r#"
 param([Parameter(Mandatory)][string]$Mode)
 $ErrorActionPreference = 'Stop'
-# Every cmdlet below is module-qualified (Storage\..., Utility\...)
-# and the parent passes a fixed system-only PSModulePath, so a
-# planted module can never shadow a disk cmdlet (v0.7.6).
+# Storage cmdlets only. NO Microsoft.PowerShell.Utility (or
+# any other module) cmdlet is used anywhere below: on a real
+# machine Utility cmdlets were not recognized mid-Write even
+# after explicit import (2026-12-26, twice), leaving the drive
+# partitioned but unformatted. JSON is built by hand, sleeping
+# and timestamps use .NET, output uses [Console]. The one
+# remaining module, Storage, is imported explicitly by
+# absolute path under $PSHOME (no autoloading, no planted
+# module shadowing), and Rust runs a Preflight mode verifying
+# every Storage cmdlet resolves BEFORE any destructive step.
+$env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules')
+$bootraManifest = [System.IO.Path]::Combine($PSHOME, 'Modules', 'Storage', 'Storage.psd1')
+if ([System.IO.File]::Exists($bootraManifest)) {
+    Import-Module $bootraManifest -ErrorAction Stop
+} else {
+    Import-Module Storage -ErrorAction Stop
+}
+function Json-Escape {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $sb = [System.Text.StringBuilder]::new()
+    foreach ($ch in $Text.ToCharArray()) {
+        if ($ch -eq '"') { $null = $sb.Append('\"') }
+        elseif ($ch -eq '\') { $null = $sb.Append('\\') }
+        elseif ([int]$ch -lt 32) { $null = $sb.AppendFormat('\u{0:x4}', [int]$ch) }
+        else { $null = $sb.Append($ch) }
+    }
+    return $sb.ToString()
+}
+function Disk-Json {
+    param($Disk)
+    $boot = if ($Disk.IsBoot) { 'true' } else { 'false' }
+    $sys = if ($Disk.IsSystem) { 'true' } else { 'false' }
+    return ('{"Number":' + [int64]$Disk.Number +
+        ',"UniqueId":"' + (Json-Escape "$($Disk.UniqueId)") +
+        '","SerialNumber":"' + (Json-Escape "$($Disk.SerialNumber)") +
+        '","Size":' + [int64]$Disk.Size +
+        ',"BusType":"' + (Json-Escape "$($Disk.BusType)") +
+        '","FriendlyName":"' + (Json-Escape "$($Disk.FriendlyName)") +
+        '","IsBoot":' + $boot + ',"IsSystem":' + $sys +
+        ',"PartitionStyle":"' + (Json-Escape "$($Disk.PartitionStyle)") + '"}')
+}
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 function Get-SafeUsbDisk {
@@ -150,7 +207,10 @@ function Get-SafeUsbDisk {
             if (-not $uidOk) { throw "Refusing to touch disk: UniqueId does not match the selected drive" }
         }
         if ($env:BOOTRA_EXPECT_SERIAL) {
-            $serOk = ("$($d.SerialNumber)".Trim() -ceq $env:BOOTRA_EXPECT_SERIAL.Trim())
+            # Native listing and PowerShell report serials with
+            # different spacing/case; compare canonical forms.
+            $norm = { param($s) ("$s" -replace '\s','').ToUpperInvariant() }
+            $serOk = ((& $norm $d.SerialNumber) -ceq (& $norm $env:BOOTRA_EXPECT_SERIAL))
             if (-not $serOk) { throw "Refusing to touch disk: serial number does not match the selected drive" }
         }
         if (-not $uidOk -and -not $serOk) {
@@ -164,14 +224,15 @@ function Get-SafeUsbDisk {
 }
 switch ($Mode) {
     'ListDisks' {
-        $disks = @(Storage\Get-Disk | Microsoft.PowerShell.Utility\Where-Object { $_.BusType -eq 'USB' } |
-            Microsoft.PowerShell.Utility\Select-Object Number, UniqueId, SerialNumber, Size, BusType, FriendlyName, IsBoot, IsSystem, PartitionStyle)
-        Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($disks) -Depth 3
+        $items = @()
+        foreach ($d in @(Storage\Get-Disk)) {
+            if ("$($d.BusType)" -eq 'USB') { $items += (Disk-Json $d) }
+        }
+        [Console]::WriteLine('[' + ($items -join ',') + ']')
     }
     'GetDisk' {
         $disk = Storage\Get-Disk -Number ([int]$env:BOOTRA_DISK_NUMBER)
-        $disk | Microsoft.PowerShell.Utility\Select-Object Number, UniqueId, SerialNumber, Size, BusType, FriendlyName, IsBoot, IsSystem, PartitionStyle |
-            Microsoft.PowerShell.Utility\ConvertTo-Json -Depth 3
+        [Console]::WriteLine((Disk-Json $disk))
     }
     'PartitionDisk' {
         $number = [int]$env:BOOTRA_DISK_NUMBER
@@ -181,11 +242,11 @@ switch ($Mode) {
             $changed = $false
             try {
                 if ($Disk.IsOffline) {
-                    Storage\Set-Disk -Number $DiskNumber -IsOffline $false
+                    $null = Storage\Set-Disk -Number $DiskNumber -IsOffline $false
                     $changed = $true
                 }
                 if ($Disk.IsReadOnly) {
-                    Storage\Set-Disk -Number $DiskNumber -IsReadOnly $false
+                    $null = Storage\Set-Disk -Number $DiskNumber -IsReadOnly $false
                     $changed = $true
                 }
             } catch {
@@ -222,10 +283,10 @@ switch ($Mode) {
         $lastPartitionCount = 'unknown'
         for ($attempt = 1; $attempt -le 2 -and -not $initialized; $attempt++) {
             $disk = Ensure-DiskOnlineWritable -DiskNumber $number -Disk (Get-SafeUsbDisk -DiskNumber $number)
-            Storage\Clear-Disk -Number $number -RemoveData -RemoveOEM -Confirm:$false
-            $deadline = (Microsoft.PowerShell.Utility\Get-Date).AddSeconds(30)
+            $null = Storage\Clear-Disk -Number $number -RemoveData -RemoveOEM -Confirm:$false
+            $deadline = [System.DateTime]::Now.AddSeconds(30)
             $stablePolls = 0
-            while ((Microsoft.PowerShell.Utility\Get-Date) -lt $deadline -and -not $initialized) {
+            while ([System.DateTime]::Now -lt $deadline -and -not $initialized) {
                 try {
                     $disk = Ensure-DiskOnlineWritable -DiskNumber $number -Disk (Get-SafeUsbDisk -DiskNumber $number)
                 } catch {
@@ -234,14 +295,14 @@ switch ($Mode) {
                         throw
                     }
                     # Disk may briefly disappear or not be ready after clearing.
-                    Start-Sleep -Milliseconds 500
+                    [System.Threading.Thread]::Sleep(500)
                     continue
                 }
                 $lastStyle = "$($disk.PartitionStyle)"
                 $lastPartitionCount = Get-DiskPartitionCount -DiskNumber $number
                 if ($lastStyle -eq 'RAW' -and $lastPartitionCount -eq 0) {
                     try {
-                        Storage\Initialize-Disk -Number $number -PartitionStyle $requestedStyle | Microsoft.PowerShell.Utility\Out-Null
+                        $null = Storage\Initialize-Disk -Number $number -PartitionStyle $requestedStyle
                         $initialized = $true
                     } catch {
                         $initError = $_.Exception.Message
@@ -272,7 +333,7 @@ switch ($Mode) {
                     $stablePolls = 0
                 }
                 if (-not $initialized) {
-                    Start-Sleep -Milliseconds 500
+                    [System.Threading.Thread]::Sleep(500)
                 }
             }
         }
@@ -280,6 +341,31 @@ switch ($Mode) {
             throw "USB drive could not be prepared for formatting: after clearing, partition style is '$lastStyle' with $lastPartitionCount partition(s) remaining (expected RAW, or '$requestedStyle' with no partitions). Unplug and reconnect the drive, then try again."
         }
         $disk = Ensure-DiskOnlineWritable -DiskNumber $number -Disk (Get-SafeUsbDisk -DiskNumber $number)
+        if ($env:BOOTRA_LAYOUT -eq 'Single') {
+            # Single mode: ONE partition for the whole drive,
+            # created once, formatted once (next step). No boot
+            # partition, no mirror. Offset 1 MiB like Multi.
+            $diskSize = [int64]$disk.Size
+            $partSize = $diskSize - 2097152
+            $partSize = $partSize - ($partSize % 1048576)
+            if ($partSize -lt (512MB)) { throw "USB drive is too small for the Single layout" }
+            $part = Storage\New-Partition -DiskNumber $number -Offset 1048576 -Size $partSize
+            if ($env:BOOTRA_PARTITION_STYLE -eq 'MBR') {
+                $null = Storage\Set-Partition -DiskNumber $number -PartitionNumber $part.PartitionNumber -IsActive $true
+                try { $null = Storage\Set-Partition -DiskNumber $number -PartitionNumber $part.PartitionNumber -MbrType FAT32 } catch { }
+            }
+            $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $part.PartitionNumber
+            $letter = "$($part.DriveLetter)"
+            if ($letter -match '^[A-Za-z]$') {
+                $null = Storage\Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $part.PartitionNumber -AccessPath "$letter`:\"
+                $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $part.PartitionNumber
+                if ("$($part.DriveLetter)" -match '^[A-Za-z]$') {
+                    throw "Drive letter $($part.DriveLetter): could not be removed from the new partition"
+                }
+            }
+            [Console]::WriteLine('{"Partition":' + [int64]$part.PartitionNumber + ',"Offset":' + [int64]$part.Offset + ',"Size":' + [int64]$part.Size + '}')
+            return
+        }
         # Create both partitions WITHOUT drive letters and do not format
         # yet: the legacy boot code is written next, while no formatted
         # volume exists on the drive, so no volume lock is needed.
@@ -308,7 +394,7 @@ switch ($Mode) {
             $bootPart = Storage\New-Partition -DiskNumber $number -Size ($bootMB * 1MB)
         }
         if ($env:BOOTRA_PARTITION_STYLE -eq 'MBR') {
-            Storage\Set-Partition -DiskNumber $number -PartitionNumber $bootPart.PartitionNumber -IsActive $true
+            $null = Storage\Set-Partition -DiskNumber $number -PartitionNumber $bootPart.PartitionNumber -IsActive $true
         }
         # Windows must not have auto-assigned letters; remove any it did
         # and verify both partitions are letterless before returning.
@@ -316,7 +402,7 @@ switch ($Mode) {
             $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $created.PartitionNumber
             $letter = "$($part.DriveLetter)"
             if ($letter -match '^[A-Za-z]$') {
-                Storage\Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $part.PartitionNumber -AccessPath "$letter`:\"
+                $null = Storage\Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $part.PartitionNumber -AccessPath "$letter`:\"
                 $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $created.PartitionNumber
                 if ("$($part.DriveLetter)" -match '^[A-Za-z]$') {
                     throw "Drive letter $($part.DriveLetter): could not be removed from new partition $($part.PartitionNumber)"
@@ -325,29 +411,45 @@ switch ($Mode) {
         }
         $bootPart = Storage\Get-Partition -DiskNumber $number -PartitionNumber $bootPart.PartitionNumber
         $dataPart = Storage\Get-Partition -DiskNumber $number -PartitionNumber $dataPart.PartitionNumber
-        [PSCustomObject]@{ BootPartition = $bootPart.PartitionNumber; DataPartition = $dataPart.PartitionNumber; BootOffset = [int64]$bootPart.Offset; DataOffset = [int64]$dataPart.Offset } | Microsoft.PowerShell.Utility\ConvertTo-Json
+        [Console]::WriteLine('{"BootPartition":' + [int64]$bootPart.PartitionNumber + ',"DataPartition":' + [int64]$dataPart.PartitionNumber + ',"BootOffset":' + [int64]$bootPart.Offset + ',"DataOffset":' + [int64]$dataPart.Offset + '}')
     }
     'FormatPartitions' {
         # Format the two letterless partitions created by PartitionDisk
         # (after the legacy boot code was written), then assign letters.
-        # Storage\Format-Volume -Partition formats a new volume on an existing
+        # Storage\the Storage format cmdlet formats a new volume on an existing
         # partition without needing a drive letter (Microsoft docs; the
         # Windows To Go procedure uses exactly this order).
         $number = [int]$env:BOOTRA_DISK_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $null = Get-SafeUsbDisk -DiskNumber $number
+        if ($env:BOOTRA_LAYOUT -eq 'Single') {
+            # Format the one Single partition FAT32, once, and
+            # give it a letter: the one visible drive in Explorer.
+            $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber ([int]$env:BOOTRA_PARTITION)
+            $null = Storage\Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel $env:BOOTRA_DATA_LABEL -Confirm:$false
+            $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber ([int]$env:BOOTRA_PARTITION)
+            $letter = "$($part.DriveLetter)"
+            if ($letter -notmatch '^[A-Za-z]$') {
+                $null = Storage\Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $part.PartitionNumber -AssignDriveLetter
+                $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $part.PartitionNumber
+                $letter = "$($part.DriveLetter)"
+            }
+            if ($letter -notmatch '^[A-Za-z]$') { throw "Could not assign a drive letter to the Single partition" }
+            [Console]::WriteLine('{"Letter":"' + $letter + '"}')
+            return
+        }
         $bootPart = Storage\Get-Partition -DiskNumber $number -PartitionNumber ([int]$env:BOOTRA_BOOT_PARTITION)
         $dataPart = Storage\Get-Partition -DiskNumber $number -PartitionNumber ([int]$env:BOOTRA_DATA_PARTITION)
         # Boot partition is 50 MiB (v0.7.2): pin a 512-byte
         # allocation unit so the FAT32 cluster count stays above
         # the 65525-cluster FAT32 minimum (~100k clusters here).
-        Storage\Format-Volume -Partition $bootPart -FileSystem FAT32 -AllocationUnitSize 512 -NewFileSystemLabel $env:BOOTRA_BOOT_LABEL -Confirm:$false | Microsoft.PowerShell.Utility\Out-Null
-        Storage\Format-Volume -Partition $dataPart -FileSystem NTFS -NewFileSystemLabel $env:BOOTRA_DATA_LABEL -Confirm:$false | Microsoft.PowerShell.Utility\Out-Null
+        $null = Storage\Format-Volume -Partition $bootPart -FileSystem FAT32 -AllocationUnitSize 512 -NewFileSystemLabel $env:BOOTRA_BOOT_LABEL -Confirm:$false
+        $null = Storage\Format-Volume -Partition $dataPart -FileSystem NTFS -NewFileSystemLabel $env:BOOTRA_DATA_LABEL -Confirm:$false
         function Get-AssignedLetter {
             param([int]$PartitionNumber)
             $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $PartitionNumber
             $letter = "$($part.DriveLetter)"
             if ($letter -notmatch '^[A-Za-z]$') {
-                Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $PartitionNumber -AssignDriveLetter
+                $null = Storage\Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $PartitionNumber -AssignDriveLetter
                 $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $PartitionNumber
                 $letter = "$($part.DriveLetter)"
             }
@@ -358,12 +460,12 @@ switch ($Mode) {
         }
         $bootLetter = Get-AssignedLetter -PartitionNumber $bootPart.PartitionNumber
         $dataLetter = Get-AssignedLetter -PartitionNumber $dataPart.PartitionNumber
-        [PSCustomObject]@{ BootLetter = $bootLetter; DataLetter = $dataLetter } | Microsoft.PowerShell.Utility\ConvertTo-Json
+        [Console]::WriteLine('{"BootLetter":"' + $bootLetter + '","DataLetter":"' + $dataLetter + '"}')
     }
     'Partitions' {
         # All partitions, including the hidden letterless boot partition.
         $number = [int]$env:BOOTRA_DISK_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $null = Get-SafeUsbDisk -DiskNumber $number
         $result = @()
         try {
             $parts = @(Storage\Get-Partition -DiskNumber $number -ErrorAction Stop)
@@ -380,24 +482,24 @@ switch ($Mode) {
             foreach ($ap in @($part.AccessPaths)) {
                 if ("$ap" -match '^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\$') { $accessPath = "$ap"; break }
             }
-            $result += [PSCustomObject]@{
-                DriveLetter = $letter
-                AccessPath = $accessPath
-                DiskNumber = $part.DiskNumber
-                PartitionNumber = $part.PartitionNumber
-                Label = if ($volume) { "$($volume.FileSystemLabel)" } else { "" }
-                FileSystem = if ($volume) { "$($volume.FileSystem)" } else { "" }
-                Size = [int64]$part.Size
-                Offset = [int64]$part.Offset
-            }
+            $label = if ($volume) { "$($volume.FileSystemLabel)" } else { "" }
+            $fs = if ($volume) { "$($volume.FileSystem)" } else { "" }
+            $result += ('{"DriveLetter":"' + $letter +
+                '","AccessPath":"' + (Json-Escape $accessPath) +
+                '","DiskNumber":' + [int64]$part.DiskNumber +
+                ',"PartitionNumber":' + [int64]$part.PartitionNumber +
+                ',"Label":"' + (Json-Escape $label) +
+                '","FileSystem":"' + (Json-Escape $fs) +
+                '","Size":' + [int64]$part.Size +
+                ',"Offset":' + [int64]$part.Offset + '}')
         }
-        Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($result) -Depth 3
+        [Console]::WriteLine('[' + ($result -join ',') + ']')
     }
     'AssignLetter' {
         # Temporarily give the hidden boot partition a drive letter (update).
         $number = [int]$env:BOOTRA_DISK_NUMBER
         $partition = [int]$env:BOOTRA_PARTITION_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $null = Get-SafeUsbDisk -DiskNumber $number
         $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $partition
         $letter = "$($part.DriveLetter)"
         if ($letter -notmatch '^[A-Za-z]$') {
@@ -405,12 +507,12 @@ switch ($Mode) {
             $assigned = $false
             if ($preferred -match '^[A-Za-z]$') {
                 try {
-                    Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AccessPath "$preferred`:\" -ErrorAction Stop
+                    $null = Storage\Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AccessPath "$preferred`:\" -ErrorAction Stop
                     $assigned = $true
                 } catch { $assigned = $false }
             }
             if (-not $assigned) {
-                Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AssignDriveLetter
+                $null = Storage\Add-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AssignDriveLetter
             }
             $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $partition
             $letter = "$($part.DriveLetter)"
@@ -418,19 +520,19 @@ switch ($Mode) {
         if ($letter -notmatch '^[A-Za-z]$') {
             throw "Could not assign a drive letter to partition $partition"
         }
-        Microsoft.PowerShell.Utility\Write-Output $letter
+        [Console]::WriteLine($letter)
     }
     'RemoveLetter' {
         # Hide a partition from Explorer by removing its drive letter.
         $number = [int]$env:BOOTRA_DISK_NUMBER
         $partition = [int]$env:BOOTRA_PARTITION_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $null = Get-SafeUsbDisk -DiskNumber $number
         $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $partition
         # Remove only the drive-letter access path. Folder mount
         # points the user created are theirs and stay untouched.
         foreach ($accessPath in @($part.AccessPaths)) {
             if ("$accessPath" -match '^[A-Za-z]:\\$') {
-                Storage\Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AccessPath "$accessPath"
+                $null = Storage\Remove-PartitionAccessPath -DiskNumber $number -PartitionNumber $partition -AccessPath "$accessPath"
             }
         }
         $part = Storage\Get-Partition -DiskNumber $number -PartitionNumber $partition
@@ -446,7 +548,7 @@ switch ($Mode) {
     'SetLabel' {
         # Migrate an old volume label (update); contents are not touched.
         $number = [int]$env:BOOTRA_DISK_NUMBER
-        Get-SafeUsbDisk -DiskNumber $number | Microsoft.PowerShell.Utility\Out-Null
+        $null = Get-SafeUsbDisk -DiskNumber $number
         $part = Storage\Get-Partition -DriveLetter $env:BOOTRA_LETTER
         if ($part.DiskNumber -ne $number) {
             throw "Drive $($env:BOOTRA_LETTER): does not belong to the selected disk"
@@ -454,15 +556,83 @@ switch ($Mode) {
         if ($env:BOOTRA_PARTITION_NUMBER -and $part.PartitionNumber -ne [int]$env:BOOTRA_PARTITION_NUMBER) {
             throw "Drive $($env:BOOTRA_LETTER): is not the expected partition"
         }
-        Storage\Set-Volume -DriveLetter $env:BOOTRA_LETTER -NewFileSystemLabel $env:BOOTRA_LABEL
+        $null = Storage\Set-Volume -DriveLetter $env:BOOTRA_LETTER -NewFileSystemLabel $env:BOOTRA_LABEL
         $volume = Storage\Get-Volume -DriveLetter $env:BOOTRA_LETTER
         if ("$($volume.FileSystemLabel)" -ne $env:BOOTRA_LABEL) {
             throw "Volume label did not change to $($env:BOOTRA_LABEL)"
         }
     }
+    'MountIso' {
+        # Single mode: mount the selected ISO read-only to extract
+        # its files. Bootra mounts with -NoDriveLetter so no
+        # virtual DVD drive ever appears in Explorer (KiA
+        # 2026-12-26); extraction reads via the volume GUID path.
+        # Output "<root>|0" when Bootra mounted it (must dismount)
+        # or "<root>|1" when the user had it mounted already
+        # (reuse as-is, never eject the user's mount).
+        $before = Storage\Get-DiskImage -ImagePath $env:BOOTRA_ISO_PATH
+        $wasMounted = [bool]$before.Attached
+        $img = $before
+        if (-not $wasMounted) {
+            $img = Storage\Mount-DiskImage -ImagePath $env:BOOTRA_ISO_PATH -NoDriveLetter -PassThru
+        }
+        try {
+            $vol = $img | Storage\Get-Volume
+            $letter = "$($vol.DriveLetter)"
+            if (-not $wasMounted -and $letter -match '^[A-Za-z]$') {
+                throw "Mounted ISO unexpectedly got drive letter $letter"
+            }
+            if ($wasMounted -and $letter -match '^[A-Za-z]$') {
+                $root = $letter + ':\'
+            } else {
+                $root = "$($vol.UniqueId)"
+                if ($root -notmatch '^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\$') {
+                    throw "Mounted ISO has no usable volume path"
+                }
+            }
+        } catch {
+            # Never leak a mount Bootra just created.
+            if (-not $wasMounted) {
+                try { $null = Storage\Dismount-DiskImage -ImagePath $env:BOOTRA_ISO_PATH } catch { }
+            }
+            throw
+        }
+        [Console]::WriteLine($root + '|' + $(if ($wasMounted) { '1' } else { '0' }))
+    }
+    'DismountIso' {
+        # Dismount and VERIFY detached; a silent failure here left
+        # a virtual DVD drive behind after every Single run
+        # (2026-12-26). Retry briefly: Explorer/antivirus may hold
+        # the volume for a moment after extraction.
+        $lastError = ''
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+                $null = Storage\Dismount-DiskImage -ImagePath $env:BOOTRA_ISO_PATH -ErrorAction Stop
+            } catch {
+                $lastError = $_.Exception.Message
+            }
+            $img = Storage\Get-DiskImage -ImagePath $env:BOOTRA_ISO_PATH
+            if (-not $img.Attached) {
+                [Console]::WriteLine('OK')
+                return
+            }
+            [System.Threading.Thread]::Sleep(500)
+        }
+        throw "ISO is still mounted after dismount attempts. $lastError"
+    }
     'LetterDisk' {
         $part = Storage\Get-Partition -DriveLetter $env:BOOTRA_LETTER
-        Microsoft.PowerShell.Utility\Write-Output "$($part.DiskNumber),$($part.PartitionNumber)"
+        [Console]::WriteLine("$($part.DiskNumber),$($part.PartitionNumber)")
+    }
+    'Preflight' {
+        # Verify every Storage cmdlet the destructive flows need
+        # resolves in THIS environment, before Rust touches the
+        # disk. Get-Command is Microsoft.PowerShell.Core (always
+        # loaded, no module dependency).
+        foreach ($cmdlet in @('Get-Disk','Set-Disk','Get-Partition','Clear-Disk','Initialize-Disk','New-Partition','Set-Partition','Remove-PartitionAccessPath','Add-PartitionAccessPath','Format-Volume','Get-Volume','Set-Volume','Mount-DiskImage','Dismount-DiskImage','Get-DiskImage')) {
+            $null = Get-Command "Storage\$cmdlet" -ErrorAction Stop
+        }
+        [Console]::WriteLine('OK')
     }
     default { throw "Unknown helper mode: $Mode" }
 }
@@ -717,6 +887,31 @@ switch ($Mode) {
         ps_helper(mode, &full, description, log)
     }
 
+    /// Before ANY destructive step: prove every Storage cmdlet
+    /// the flow needs resolves in this environment. Failing
+    /// here leaves the disk untouched; failing mid-Write left
+    /// unformatted partitions (2026-12-26).
+    fn preflight_powershell(log: Log) -> Result<(), String> {
+        let out = ps_helper(
+            "Preflight",
+            &[],
+            "Check Windows storage commands before touching the drive",
+            log,
+        )
+        .map_err(|e| {
+            format!(
+                "Windows storage commands are not available, so nothing was changed on the drive.\n{e}"
+            )
+        })?;
+        if out.trim() != "OK" {
+            return Err(
+                "Windows storage commands are not available, so nothing was changed on the drive."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     fn parse_json(text: &str, what: &str) -> Result<json::Value, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -734,19 +929,52 @@ switch ($Mode) {
     }
 
     pub fn list_usb_disks(log: Log) -> Result<Vec<DiskInfo>, String> {
-        let out = ps_helper("ListDisks", &[], "List USB disks", log)?;
-        let disks: Vec<DiskInfo> = json_array(&out, "disk list")?
-            .iter()
-            .map(DiskInfo::from_json)
-            .filter(|d| {
-                disk_safety(d).ok
-                    && (!d.unique_id.trim().is_empty() || !d.serial_number.trim().is_empty())
-            })
-            .collect();
+        // Native enumeration first: detection must not depend on
+        // PowerShell/Storage cmdlets starting correctly (field
+        // report 2026-12-26: helper exit 1, no drive listed in
+        // either tab, Refresh useless). PowerShell is only a
+        // fallback when native finds nothing.
+        log_line(log, "List USB disks");
+        let native = raw::list_usb_disks_native();
+        let reported = if native.is_empty() {
+            let out = ps_helper("ListDisks", &[], "List USB disks (fallback)", log)?;
+            json_array(&out, "disk list")?
+                .iter()
+                .map(DiskInfo::from_json)
+                .collect::<Vec<_>>()
+        } else {
+            native
+        };
+        let mut disks = Vec::new();
+        for d in reported {
+            let check = disk_listable(&d);
+            if check.ok {
+                disks.push(d);
+            } else {
+                // Never drop a reported disk silently: the log must
+                // say why a plugged-in flash is not listed.
+                log_line(
+                    log,
+                    &format!(
+                        "Not listing disk {} ({}): {}",
+                        d.number.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                        d.friendly_name,
+                        check.reasons.join("; ")
+                    ),
+                );
+            }
+        }
         Ok(disks)
     }
 
     fn get_disk(number: i64, log: Log) -> Result<DiskInfo, String> {
+        // Native first: identity re-verification runs before
+        // every destructive step and must not depend on
+        // PowerShell starting correctly. PowerShell is only a
+        // fallback when the native read fails outright.
+        if let Some(disk) = raw::disk_info_native(number) {
+            return Ok(disk);
+        }
         let out = ps_helper(
             "GetDisk",
             &[("BOOTRA_DISK_NUMBER", number.to_string())],
@@ -758,7 +986,19 @@ switch ($Mode) {
 
     /// Right before any destructive/raw step: re-read and re-match identity.
     fn assert_disk_identity(snapshot: &DiskSnapshot, log: Log) -> Result<DiskInfo, String> {
-        let current = get_disk(snapshot.number, log)?;
+        let mut current = get_disk(snapshot.number, log)?;
+        // disk_info_native leaves unique_id empty; if the selection
+        // snapshot came from PowerShell fallback and carries a UniqueId,
+        // re-read through PowerShell instead of falsely failing.
+        if !snapshot.unique_id.trim().is_empty() && current.unique_id.trim().is_empty() {
+            let out = ps_helper(
+                "GetDisk",
+                &[("BOOTRA_DISK_NUMBER", snapshot.number.to_string())],
+                "Re-read selected disk",
+                log,
+            )?;
+            current = DiskInfo::from_json(&parse_json(&out, "disk info")?);
+        }
         let safety = disk_safety(&current);
         if !safety.ok {
             return Err(format!(
@@ -783,6 +1023,21 @@ switch ($Mode) {
         log: Log,
     ) -> Result<(), String> {
         let clean = letter.trim_end_matches([':', '\\']);
+        if let Some((owner, owner_partition)) = raw::letter_owner_native(clean) {
+            if owner != disk_number {
+                return Err(format!(
+                    "Drive {clean}: does not belong to the selected disk; operation stopped"
+                ));
+            }
+            if let Some(expected) = partition {
+                if owner_partition != expected {
+                    return Err(format!(
+                        "Drive {clean}: is partition {owner_partition}, not the expected partition {expected}; operation stopped"
+                    ));
+                }
+            }
+            return Ok(());
+        }
         let out = ps_helper(
             "LetterDisk",
             &[("BOOTRA_LETTER", clean.to_string())],
@@ -1141,16 +1396,44 @@ switch ($Mode) {
         boot_letter: &str,
         data_letter: &str,
         settings: &Settings,
+        cfg_override: Option<&str>,
         log: Log,
     ) -> Result<(), String> {
         let boot_root = PathBuf::from(format!("{boot_letter}:\\"));
         let data_root = PathBuf::from(format!("{data_letter}:\\"));
         if settings.boot_mode != BootMode::Legacy {
-            // shim as the fallback loader; it chainloads grubx64.efi and
-            // offers MOK enrollment. With Secure Boot off it just works.
-            write_file(&rel(&boot_root, "EFI\\Boot\\bootx64.efi"), SHIM_X64, log)?;
-            write_file(&rel(&boot_root, "EFI\\Boot\\grubx64.efi"), GRUB_X64, log)?;
-            write_file(&rel(&boot_root, "EFI\\Boot\\mmx64.efi"), MM_X64, log)?;
+            if settings.secure_boot {
+                // Secure Boot chain: Microsoft-signed shim as the
+                // fallback loader, chainloading our signed GRUB;
+                // MokManager (vendor-signed) enrolls the public
+                // Bootra cert once per PC. Cert goes on the boot
+                // partition and the data root, where MokManager's
+                // "Enroll key from disk" finds it easily.
+                write_file(&rel(&boot_root, "EFI\\Boot\\bootx64.efi"), SHIM_X64, log)?;
+                write_file(&rel(&boot_root, "EFI\\Boot\\grubx64.efi"), GRUB_X64, log)?;
+                write_file(&rel(&boot_root, "EFI\\Boot\\mmx64.efi"), MM_X64, log)?;
+                write_file(&rel(&boot_root, "EFI\\Boot\\bootra.cer"), BOOTRA_CER, log)?;
+                // UEFI/MokManager normally reads only FAT32, not NTFS,
+                // so the enrollment cert must live on BOOTRABOOT root.
+                write_file(&rel(&boot_root, MOK_CERT_NAME), BOOTRA_CER, log)?;
+                write_file(&rel(&data_root, MOK_CERT_NAME), BOOTRA_CER, log)?;
+            } else {
+                // Direct GRUB, no shim: Secure Boot must be off.
+                write_file(&rel(&boot_root, "EFI\\Boot\\bootx64.efi"), GRUB_X64, log)?;
+                write_file(&rel(&boot_root, "EFI\\Boot\\grubx64.efi"), GRUB_X64, log)?;
+                for stale in ["EFI\\Boot\\mmx64.efi", "EFI\\Boot\\bootra.cer", MOK_CERT_NAME] {
+                    let path = rel(&boot_root, stale);
+                    if path.is_file() {
+                        std::fs::remove_file(&path)
+                            .map_err(|e| format!("Cannot remove {}: {e}", path.display()))?;
+                    }
+                }
+                let cert = rel(&data_root, MOK_CERT_NAME);
+                if cert.is_file() {
+                    std::fs::remove_file(&cert)
+                        .map_err(|e| format!("Cannot remove {}: {e}", cert.display()))?;
+                }
+            }
             write_file(&rel(&boot_root, "EFI\\Boot\\bootia32.efi"), GRUB_IA32, log)?;
         }
         for root in [&boot_root, &data_root] {
@@ -1208,19 +1491,34 @@ switch ($Mode) {
             write_win7_bcd(root, log);
             // grub.cfg last: it is what applies the new settings, so write
             // it only after every file it references is in place.
+            if cfg_override.is_some() {
+                write_file(
+                    &rel(root, "bootra\\BootraSingle.env"),
+                    b"single=1\n",
+                    log,
+                )?;
+            }
             write_file(
                 &rel(root, "bootra\\grub.cfg"),
-                grub_cfg_content(settings).as_bytes(),
+                cfg_override
+                    .map(|c| c.as_bytes().to_vec())
+                    .unwrap_or_else(|| grub_cfg_content(settings).into_bytes())
+                    .as_slice(),
                 log,
             )?;
         }
         // Keep the data-partition mirror out of the user's way:
         // hidden+system folders, like the drive-icon files.
+        // NOTE: the ACL lock is deliberately NOT applied here.
+        // Locking before verification made the verify read of
+        // bootra\grub.cfg fail on real Windows (reported
+        // "missing or incomplete" right after a successful
+        // write). Callers lock via lock_data_mirror() only
+        // after verification has read the mirror back.
         for folder in ["bootra", "boot"] {
             let path = data_root.join(folder);
             if path.is_dir() {
                 set_file_attributes(&path, 0x2 | 0x4)?;
-                lock_data_folder(&path, log);
             }
         }
         if settings.boot_mode == BootMode::Legacy {
@@ -1233,10 +1531,33 @@ switch ($Mode) {
                     log_line(log, &format!("Remove {} (Legacy only)", path.display()));
                 }
             }
+            for root in [&boot_root, &data_root] {
+                let cert = rel(root, MOK_CERT_NAME);
+                if cert.is_file() {
+                    std::fs::remove_file(&cert)
+                        .map_err(|e| format!("Cannot remove {}: {e}", cert.display()))?;
+                    log_line(log, &format!("Remove {} (Legacy only)", cert.display()));
+                }
+            }
         }
         Ok(())
     }
 
+
+    /// Applies the ACL lock to the data-partition mirror folders.
+    /// Must run only AFTER verify_boot_files has read the mirror
+    /// back (or immediately after writing when verification is
+    /// off): locking first broke the verify read on real
+    /// Windows (fix13).
+    fn lock_data_mirror(data_letter: &str, log: Log) {
+        let data_root = PathBuf::from(format!("{data_letter}:\\"));
+        for folder in ["bootra", "boot"] {
+            let path = data_root.join(folder);
+            if path.is_dir() {
+                lock_data_folder(&path, log);
+            }
+        }
+    }
 
     /// Locks a Bootra folder on the writable NTFS data partition
     /// (v0.7.6): Administrators/SYSTEM full, standard users
@@ -1529,6 +1850,7 @@ switch ($Mode) {
     // ------------------------------------------------------------------
 
     mod raw {
+        use crate::DiskInfo;
         use std::ffi::c_void;
 
         pub type Handle = *mut c_void;
@@ -1575,6 +1897,58 @@ switch ($Mode) {
             fn CloseHandle(handle: Handle) -> i32;
             fn GetLastError() -> u32;
             fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+            fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+            fn DeviceIoControl(
+                handle: Handle,
+                code: u32,
+                in_buf: *const u8,
+                in_len: u32,
+                out_buf: *mut u8,
+                out_len: u32,
+                returned: *mut u32,
+                overlapped: *mut c_void,
+            ) -> i32;
+            fn GetCurrentProcess() -> Handle;
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_available: *mut u64,
+                total_bytes: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+        }
+
+        #[link(name = "userenv")]
+        extern "system" {
+            fn GetUserProfileDirectoryW(token: Handle, buffer: *mut u16, size: *mut u32) -> i32;
+        }
+
+        /// Real user profile directory from the process token, so
+        /// elevated children get USERPROFILE/APPDATA without
+        /// inheriting the launching environment.
+        pub fn user_profile_directory() -> Option<String> {
+            const TOKEN_QUERY: u32 = 0x0008;
+            unsafe {
+                let mut token: Handle = std::ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                    || token.is_null()
+                {
+                    return None;
+                }
+                let mut buf = vec![0u16; 260];
+                let mut len = buf.len() as u32;
+                let ok = GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut len);
+                CloseHandle(token);
+                if ok == 0 || len == 0 || len as usize > buf.len() {
+                    return None;
+                }
+                let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+                Some(String::from_utf16_lossy(&buf[..end]))
+            }
         }
 
         /// The real Windows system directory (e.g. C:\\Windows\\System32)
@@ -1628,6 +2002,91 @@ switch ($Mode) {
                 }));
             }
             Ok(RawHandle(handle))
+        }
+
+        /// Locked+dismounted volume guard. Windows refuses raw
+        /// writes to a mounted volume's sectors (error 5, KiA
+        /// fix8 field report) even after the drive letter is
+        /// removed - the volume stays mounted. Locking and
+        /// dismounting first is the documented way; the handle
+        /// stays open for the whole raw write, unlock on drop.
+        pub struct VolumeLock {
+            handle: RawHandle,
+        }
+        impl Drop for VolumeLock {
+            fn drop(&mut self) {
+                const FSCTL_UNLOCK_VOLUME: u32 = 0x0009_001C;
+                let mut returned = 0u32;
+                unsafe {
+                    DeviceIoControl(
+                        self.handle.0,
+                        FSCTL_UNLOCK_VOLUME,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+
+        pub fn lock_and_dismount_volume(letter: &str) -> Result<VolumeLock, String> {
+            const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+            const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+            let handle = open(&format!("\\\\.\\{letter}:"), true, 0)
+                .map_err(|e| format!("Cannot open the USB volume to lock it: {e}"))?;
+            let mut returned = 0u32;
+            let mut last_err = 0u32;
+            let mut locked = false;
+            // Explorer/antivirus may hold the volume briefly.
+            for attempt in 0..10 {
+                let ok = unsafe {
+                    DeviceIoControl(
+                        handle.0,
+                        FSCTL_LOCK_VOLUME,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    locked = true;
+                    break;
+                }
+                last_err = unsafe { GetLastError() };
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+            if !locked {
+                return Err(format!(
+                    "Cannot lock the USB volume (Windows error {last_err}). Close any Explorer window or program using the drive, then run Single Write again. Nothing was written to the boot sector."
+                ));
+            }
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle.0,
+                    FSCTL_DISMOUNT_VOLUME,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!(
+                    "Cannot dismount the USB volume (Windows error {err}). Close any Explorer window or program using the drive, then run Single Write again. Nothing was written to the boot sector."
+                ));
+            }
+            Ok(VolumeLock { handle })
         }
 
         pub fn open_physical_drive(disk_number: i64) -> Result<RawHandle, String> {
@@ -1709,6 +2168,250 @@ switch ($Mode) {
             }
             Ok(())
         }
+
+        /// Write bytes at an absolute byte offset (512-aligned
+        /// offsets/lengths from the FAT32 format generation).
+        pub fn write_at(handle: &RawHandle, offset: u64, data: &[u8]) -> Result<(), String> {
+            unsafe {
+                if SetFilePointerEx(handle.0, offset as i64, std::ptr::null_mut(), 0) == 0 {
+                    return Err(format!(
+                        "Cannot seek on USB disk (Windows error {})",
+                        GetLastError()
+                    ));
+                }
+                let mut done = 0u32;
+                if WriteFile(
+                    handle.0,
+                    data.as_ptr(),
+                    data.len() as u32,
+                    &mut done,
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    return Err(format!(
+                        "Cannot write USB disk (Windows error {})",
+                        GetLastError()
+                    ));
+                }
+                if done as usize != data.len() {
+                    return Err(format!(
+                        "Short write on USB disk ({done} of {} bytes)",
+                        data.len()
+                    ));
+                }
+                if FlushFileBuffers(handle.0) == 0 {
+                    return Err(format!(
+                        "Cannot flush USB disk writes (Windows error {})",
+                        GetLastError()
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        fn ioctl(handle: &RawHandle, code: u32, input: &[u8], out_len: usize) -> Option<Vec<u8>> {
+            let mut out = vec![0u8; out_len];
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle.0,
+                    code,
+                    if input.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        input.as_ptr()
+                    },
+                    input.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                None
+            } else {
+                out.truncate(returned as usize);
+                Some(out)
+            }
+        }
+
+        fn u32_at(buf: &[u8], offset: usize) -> u32 {
+            buf.get(offset..offset + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .unwrap_or(0)
+        }
+
+        fn ansi_at(buf: &[u8], offset: u32) -> String {
+            if offset == 0 || offset as usize >= buf.len() {
+                return String::new();
+            }
+            let start = offset as usize;
+            let end = buf[start..]
+                .iter()
+                .position(|c| *c == 0)
+                .map(|p| start + p)
+                .unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[start..end]).trim().to_string()
+        }
+
+        /// Disk number holding the running Windows volume, so it
+        /// is never offered as a target even if it is USB-attached.
+        fn windows_disk_number() -> Option<i64> {
+            let mut buf = vec![0u16; 260];
+            let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+            if len == 0 || len as usize >= buf.len() {
+                return None;
+            }
+            let win = String::from_utf16_lossy(&buf[..len as usize]);
+            let letter = win.chars().next().filter(|c| c.is_ascii_alphabetic())?;
+            let handle = open(&format!("\\\\.\\{letter}:"), false, 0).ok()?;
+            // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: count, then
+            // extents of {DiskNumber u32, pad, StartingOffset i64,
+            // ExtentLength i64}.
+            let out = ioctl(&handle, 0x0056_0000, &[], 512)?;
+            if out.len() < 16 || u32_at(&out, 0) == 0 {
+                return None;
+            }
+            Some(u32_at(&out, 8) as i64)
+        }
+
+        /// One disk natively (no PowerShell), or None when the
+        /// disk cannot be opened/read. Bus type may be non-USB;
+        /// callers apply disk_safety themselves.
+        pub fn disk_info_native(number: i64) -> Option<DiskInfo> {
+            const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+            const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
+            const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
+            let handle = open(&format!("\\\\.\\PhysicalDrive{number}"), false, 0).ok()?;
+            let query = [0u8; 12];
+            let desc = ioctl(&handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, 1024)?;
+            if desc.len() < 36 {
+                return None;
+            }
+            let bus = match u32_at(&desc, 28) {
+                7 => "USB",
+                1 => "SCSI",
+                2 => "ATAPI",
+                3 => "ATA",
+                8 => "RAID",
+                9 => "iSCSI",
+                10 => "SAS",
+                11 => "SATA",
+                12 => "SD",
+                13 => "MMC",
+                17 => "NVMe",
+                _ => "Unknown",
+            };
+            let vendor = ansi_at(&desc, u32_at(&desc, 12));
+            let product = ansi_at(&desc, u32_at(&desc, 16));
+            let serial = ansi_at(&desc, u32_at(&desc, 24));
+            let size = ioctl(&handle, IOCTL_DISK_GET_LENGTH_INFO, &[], 8)
+                .filter(|b| b.len() >= 8)
+                .map(|b| i64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])))
+                .unwrap_or(0);
+            let partition_style = ioctl(&handle, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], 65536)
+                .map(|b| match u32_at(&b, 0) {
+                    0 => "MBR",
+                    1 => "GPT",
+                    _ => "RAW",
+                })
+                .unwrap_or("RAW")
+                .to_string();
+            let friendly = format!("{vendor} {product}").trim().to_string();
+            let is_windows = windows_disk_number() == Some(number);
+            Some(DiskInfo {
+                number: Some(number),
+                unique_id: String::new(),
+                serial_number: serial,
+                size,
+                bus_type: bus.to_string(),
+                friendly_name: if friendly.is_empty() {
+                    "USB drive".to_string()
+                } else {
+                    friendly
+                },
+                is_boot: is_windows,
+                is_system: is_windows,
+                partition_style,
+            })
+        }
+
+        /// Partition layout natively via
+        /// IOCTL_DISK_GET_DRIVE_LAYOUT_EX: (number, offset, size)
+        /// per real partition. This replaces the PowerShell
+        /// 'Partitions' re-read before the Legacy boot write -
+        /// the exact step that died mid-Write on 2026-12-26.
+        pub fn partition_layout_native(
+            number: i64,
+        ) -> Result<Vec<(i64, i64, i64)>, String> {
+            const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
+            let handle = open(&format!("\\\\.\\PhysicalDrive{number}"), false, 0)
+                .map_err(|e| format!("Re-read partitions before Legacy boot write: {e}"))?;
+            let buf = ioctl(&handle, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], 65536)
+                .ok_or_else(|| {
+                    format!(
+                        "Re-read partitions before Legacy boot write failed (Windows error {})",
+                        unsafe { GetLastError() }
+                    )
+                })?;
+            Ok(crate::parse_drive_layout_ex(&buf))
+        }
+
+        /// Which (disk, partition) a drive letter belongs to,
+        /// natively: volume disk extents give disk + offset, the
+        /// native layout maps offset to partition number.
+        pub fn letter_owner_native(letter: &str) -> Option<(i64, i64)> {
+            let clean = letter.trim_end_matches([':', '\\']);
+            if clean.len() != 1 {
+                return None;
+            }
+            let handle = open(&format!("\\\\.\\{clean}:"), false, 0).ok()?;
+            // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
+            let out = ioctl(&handle, 0x0056_0000, &[], 512)?;
+            if out.len() < 32 || u32_at(&out, 0) == 0 {
+                return None;
+            }
+            let disk = u32_at(&out, 8) as i64;
+            let offset = i64::from_le_bytes(out[16..24].try_into().ok()?);
+            let partition = partition_layout_native(disk)
+                .ok()?
+                .iter()
+                .find(|(_, off, _)| *off == offset)
+                .map(|(num, _, _)| *num)?;
+            Some((disk, partition))
+        }
+
+        pub fn free_space_bytes(dir: &std::path::Path) -> Option<u64> {
+            let mut free_avail: u64 = 0;
+            let mut total: u64 = 0;
+            let mut total_free: u64 = 0;
+            let path = wide(&dir.to_string_lossy());
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    path.as_ptr(),
+                    &mut free_avail,
+                    &mut total,
+                    &mut total_free,
+                )
+            };
+            if ok != 0 {
+                Some(free_avail)
+            } else {
+                None
+            }
+        }
+
+        /// Native USB disk enumeration (no PowerShell): the drive
+        /// list must work even when the Storage cmdlets cannot
+        /// run. Bus type, serial, size and partition style come
+        /// from the storage stack itself.
+        pub fn list_usb_disks_native() -> Vec<DiskInfo> {
+            (0..64i64)
+                .filter_map(disk_info_native)
+                .filter(|d| d.bus_type == "USB")
+                .collect()
+        }
     }
 
     /// Writes GRUB legacy boot code: core image into the gap, boot.img to
@@ -1746,20 +2449,12 @@ switch ($Mode) {
         }
         // Re-read layout immediately before raw writes; a concurrent
         // repartition must abort, not land core.img inside a volume.
+        // Native IOCTL re-read, no PowerShell: this exact step
+        // died mid-Write on 2026-12-26 when Utility cmdlets
+        // were not recognized, leaving unformatted partitions.
         let read_layout = || -> Result<Vec<(i64, i64, i64)>, String> {
-            let out = ps_helper_for_disk(
-                snapshot,
-                "Partitions",
-                &[("BOOTRA_DISK_NUMBER", snapshot.number.to_string())],
-                "Re-read partitions before Legacy boot write",
-                log,
-            )?;
-            let mut layout: Vec<(i64, i64, i64)> = json_array(&out, "partition layout")?
-                .iter()
-                .map(PartitionInfo::from_json)
-                .map(|p| (p.partition_number, p.offset, p.size))
-                .collect();
-            layout.sort();
+            log_line(log, "Re-read partitions before Legacy boot write");
+            let layout = raw::partition_layout_native(snapshot.number)?;
             let first = layout.iter().map(|x| x.1).min();
             if layout.len() != 2
                 || layout.iter().any(|x| x.1 <= 0 || x.2 <= 0)
@@ -1816,6 +2511,7 @@ switch ($Mode) {
     /// Why a prepared layout was not found, structured so the GUI
     /// probe and the status line never compare error strings.
     enum FindPreparedError {
+        SingleDrive,
         NotBootra,
         MarkerMissing,
         WrongCode,
@@ -1826,6 +2522,7 @@ switch ($Mode) {
     impl FindPreparedError {
         fn message(&self) -> String {
             match self {
+                FindPreparedError::SingleDrive => "This is a Single-mode drive: it boots its extracted Windows directly. Multi Update does not apply to it, so nothing was changed. To change it, write it again in the Single tab (or Prepare it in Multi, which erases it).".into(),
                 FindPreparedError::NotBootra => not_bootra_drive_error(),
                 FindPreparedError::MarkerMissing => marker_missing_error(),
                 FindPreparedError::WrongCode => wrong_code_error(),
@@ -1918,6 +2615,27 @@ switch ($Mode) {
             .map(PartitionInfo::from_json)
             .collect();
         let Some(mut layout) = classify_prepared(&partitions) else {
+            // One-partition Single drive: recognized by its
+            // marker, so the probe reports SingleDrive and Multi
+            // Update refuses with a clear message instead of
+            // treating it as an unknown drive.
+            if partitions.len() == 1 {
+                let part = &partitions[0];
+                let root = if !part.drive_letter.is_empty() {
+                    Some(PathBuf::from(format!("{}:\\", part.drive_letter)))
+                } else if !part.access_path.is_empty() {
+                    Some(PathBuf::from(&part.access_path))
+                } else {
+                    None
+                };
+                if let Some(root) = root {
+                    if root.join(SINGLE_MARKER).is_file()
+                        || root.join("bootra\\BootraSingle.env").is_file()
+                    {
+                        return Err(FindPreparedError::SingleDrive);
+                    }
+                }
+            }
             return Err(FindPreparedError::NotBootra);
         };
         let marker_path = if let Some(data_letter) = layout.data_letter.clone() {
@@ -1973,12 +2691,29 @@ switch ($Mode) {
     pub fn probe_bootra(snapshot: &DiskSnapshot) -> BootraProbe {
         let quiet: LogFn = std::sync::Arc::new(|_: &str| {});
         match find_prepared_inner(snapshot, &quiet, false) {
-            Ok(_) => BootraProbe::Prepared,
+            Ok(layout) => {
+                let single_env = layout
+                    .data_letter
+                    .as_ref()
+                    .map(|l| PathBuf::from(format!("{l}:\\bootra\\BootraSingle.env")))
+                    .or_else(|| {
+                        layout
+                            .data_access_path
+                            .as_ref()
+                            .map(|p| PathBuf::from(p).join("bootra\\BootraSingle.env"))
+                    });
+                if single_env.map(|p| p.is_file()).unwrap_or(false) {
+                    BootraProbe::SingleDrive
+                } else {
+                    BootraProbe::Prepared
+                }
+            }
             Err(FindPreparedError::DataLetterMissing) => {
                 BootraProbe::PreparedDataLetterMissing
             }
             Err(FindPreparedError::MarkerMissing) => BootraProbe::MarkerMissing,
             Err(FindPreparedError::WrongCode) => BootraProbe::WrongCode,
+            Err(FindPreparedError::SingleDrive) => BootraProbe::SingleDrive,
             Err(FindPreparedError::NotBootra) => BootraProbe::NotBootra,
             Err(FindPreparedError::Other(_)) => BootraProbe::Unavailable,
         }
@@ -1992,10 +2727,32 @@ switch ($Mode) {
     /// partition: an update must not depend on, or touch, its
     /// contents). grub.cfg and Bootra.ini must match the selected
     /// settings exactly, proving timeout/bypass were applied.
+    /// Reads a file and compares it to the expected bytes,
+    /// retrying the read once after a short pause. A just-
+    /// written file on a freshly formatted USB volume can be
+    /// momentarily unreadable/incomplete through the drive
+    /// letter (cache/Explorer/antivirus), which previously
+    /// failed verification as "missing or incomplete" even
+    /// though the write had succeeded (fix13).
+    fn read_matches_expected(path: &Path, expected: &[u8]) -> bool {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            if let Ok(actual) = std::fs::read(path) {
+                if actual == expected {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn verify_boot_files(
         boot_letter: &str,
         data_letter: &str,
         settings: &Settings,
+        cfg_override: Option<&str>,
         log: Log,
     ) -> Result<(), String> {
         log_line(log, "Verifying the boot files...");
@@ -2026,13 +2783,20 @@ switch ($Mode) {
             ),
         ];
         if settings.boot_mode != BootMode::Legacy {
-            checks.push((rel(&boot_root, "EFI\\Boot\\bootx64.efi"), SHIM_X64.to_vec()));
+            if settings.secure_boot {
+                checks.push((rel(&boot_root, "EFI\\Boot\\bootx64.efi"), SHIM_X64.to_vec()));
+                checks.push((rel(&boot_root, "EFI\\Boot\\mmx64.efi"), MM_X64.to_vec()));
+                checks.push((rel(&boot_root, "EFI\\Boot\\bootra.cer"), BOOTRA_CER.to_vec()));
+                checks.push((rel(&boot_root, MOK_CERT_NAME), BOOTRA_CER.to_vec()));
+                checks.push((rel(&data_root, MOK_CERT_NAME), BOOTRA_CER.to_vec()));
+            } else {
+                checks.push((rel(&boot_root, "EFI\\Boot\\bootx64.efi"), GRUB_X64.to_vec()));
+            }
             checks.push((rel(&boot_root, "EFI\\Boot\\grubx64.efi"), GRUB_X64.to_vec()));
             checks.push((
                 rel(&boot_root, "EFI\\Boot\\bootia32.efi"),
                 GRUB_IA32.to_vec(),
             ));
-            checks.push((rel(&boot_root, "EFI\\Boot\\mmx64.efi"), MM_X64.to_vec()));
         } else {
             for relative in EFI_BOOT_FILES {
                 let path = rel(&boot_root, relative);
@@ -2043,16 +2807,22 @@ switch ($Mode) {
                     ));
                 }
             }
+            for root in [&boot_root, &data_root] {
+                let cert = rel(root, MOK_CERT_NAME);
+                if cert.is_file() {
+                    return Err(format!(
+                        "Verification failed: {} still present in Legacy-only mode",
+                        cert.display()
+                    ));
+                }
+            }
         }
         for (path, expected) in checks {
             // Full content compare, not just size: same-size
             // corruption or a swapped file must fail verification.
-            let actual = std::fs::read(&path).unwrap_or_default();
-            // Direct byte compare (v0.7.7): hashing both sides
-            // copied and SHA-256'd ~14 MB of embedded constants
-            // on every verify for no benefit - `expected` is
-            // already in memory, equality is the exact check.
-            if actual != expected {
+            // One retry after a pause (fix13): a just-written
+            // file can read back incomplete momentarily.
+            if !read_matches_expected(&path, &expected) {
                 return Err(format!(
                     "Verification failed: {} missing or incomplete",
                     path.display()
@@ -2061,7 +2831,7 @@ switch ($Mode) {
         }
         let cfg = std::fs::read_to_string(rel(&boot_root, "bootra\\grub.cfg"))
             .map_err(|e| format!("Verification failed: cannot read grub.cfg: {e}"))?;
-        if cfg != grub_cfg_content(settings) {
+        if cfg != cfg_override.map(|c| c.to_string()).unwrap_or_else(|| grub_cfg_content(settings)) {
             return Err(
                 "Verification failed: grub.cfg does not match the selected settings".into(),
             );
@@ -2077,7 +2847,7 @@ switch ($Mode) {
         // actually loads on BIOSes that cannot read the last
         // partition must be exact too.
         for (relative, expected) in [
-            ("bootra\\grub.cfg", grub_cfg_content(settings).into_bytes()),
+            ("bootra\\grub.cfg", cfg_override.map(|c| c.as_bytes().to_vec()).unwrap_or_else(|| grub_cfg_content(settings).into_bytes())),
             ("bootra\\Bootra.ini", start_config_content(settings).into_bytes()),
             ("bootra\\winpeshl.ini", winpeshl_ini_content().into_bytes()),
             ("bootra\\wimboot", WIMBOOT.to_vec()),
@@ -2088,8 +2858,7 @@ switch ($Mode) {
             ("boot\\grub\\grubenv", grubenv_content()),
         ] {
             let path = rel(&data_root, relative);
-            let actual = std::fs::read(&path).unwrap_or_default();
-            if actual != expected {
+            if !read_matches_expected(&path, &expected) {
                 return Err(format!(
                     "Verification failed: {} missing or incomplete",
                     path.display()
@@ -2117,6 +2886,1188 @@ switch ($Mode) {
 
     pub fn prepare(snapshot: &DiskSnapshot, settings: &Settings, log: Log) -> Result<(), String> {
         let _guard = operation_guard()?;
+        let letters = prepare_inner(snapshot, settings, None, log)?;
+        log_line(
+            log,
+            &format!(
+                "Done. Copy your Windows ISO files onto the BOOTRA drive ({}:, root folder).",
+                letters.data
+            ),
+        );
+        if settings.secure_boot && settings.boot_mode != BootMode::Legacy {
+            log_line(log, secure_boot_enroll_text());
+        } else if settings.boot_mode != BootMode::Legacy {
+            log_line(log, "Secure Boot must be off in the PC BIOS.");
+        }
+        Ok(())
+    }
+
+    /// RAII ISO mount: dismounts on drop (success, failure and
+    /// panic alike) ONLY if Bootra created the mount. Failure is
+    /// logged, never silently ignored - a silent dismount failure
+    /// left a virtual DVD drive after every Single run.
+    struct IsoMountGuard {
+        iso_path: String,
+        owned: bool,
+        log: LogFn,
+    }
+
+    impl Drop for IsoMountGuard {
+        fn drop(&mut self) {
+            if !self.owned {
+                return;
+            }
+            match ps_helper(
+                "DismountIso",
+                &[("BOOTRA_ISO_PATH", self.iso_path.clone())],
+                "Unmount ISO",
+                &self.log,
+            ) {
+                Ok(_) => log_line(&self.log, "ISO unmounted."),
+                Err(e) => log_line(
+                    &self.log,
+                    &format!(
+                        "Warning: could not unmount the ISO; its virtual DVD drive may remain in Explorer. Eject it manually. ({e})"
+                    ),
+                ),
+            }
+        }
+    }
+
+    /// Cooperative cancellation checkpoint (Single Write).
+    fn check_cancel(cancel: &CancelFlag) -> Result<(), String> {
+        if cancel_requested(cancel) {
+            Err(CANCELLED_ERROR.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Single mode (v0.8.0), Rufus-style: user selects ONE ISO in
+    /// the app; Bootra writes it to ONE visible FAT32 partition -
+    /// partition once, format once, extract the ISO's files, boot
+    /// directly with the ISO's own boot files (bootmgr/BCD Legacy,
+    /// efi/boot UEFI). No second partition, no mirror, no GRUB.
+    /// install.wim over 4 GB is split with DISM (install.swm);
+    /// install.esd over 4 GB is converted then split. Windows
+    /// 7-era media gets the WinPE helper injected into boot.wim
+    /// (xHCI USB 3.0 staging) via DISM; the Windows 11 bypass is
+    /// an autounattend.xml LabConfig file. Everything (ISO boot
+    /// files, large files, DISM work) is validated/prepared
+    /// BEFORE the erase.
+    pub fn prepare_single(
+        snapshot: &DiskSnapshot,
+        settings: &Settings,
+        iso_path: &str,
+        log: Log,
+        progress: &ProgressFn,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        use std::io::Read;
+        let _guard = operation_guard()?;
+        check_cancel(cancel)?;
+        preflight_powershell(log)?;
+        check_cancel(cancel)?;
+        let disk = assert_disk_identity(snapshot, log)?;
+        let mut effective = settings.clone();
+        effective.timeout_sec = 0;
+        let meta = std::fs::metadata(iso_path)
+            .map_err(|e| format!("Cannot read the selected ISO file: {e}"))?;
+        if !meta.is_file() {
+            return Err("The selected ISO path is not a file.".into());
+        }
+        let state = SingleState {
+            settings: effective.clone(),
+            iso_path: Some(iso_path.to_string()),
+        };
+        state.validate(disk.size, Some(meta.len() as i64))?;
+        if let Some(letter) = iso_path.chars().next().filter(|c| c.is_ascii_alphabetic()) {
+            if iso_path.chars().nth(1) == Some(':') {
+                if let Ok(out) = ps_helper(
+                    "LetterDisk",
+                    &[("BOOTRA_LETTER", letter.to_string())],
+                    "Check ISO is not on the target drive",
+                    log,
+                ) {
+                    let src_disk: Option<i64> =
+                        out.trim().split(',').next().and_then(|v| v.trim().parse().ok());
+                    if src_disk == Some(snapshot.number) {
+                        return Err("The ISO file is on the same USB drive that would be erased. Move it to another drive first.".into());
+                    }
+                }
+            }
+        }
+        {
+            let mut f = std::fs::File::open(iso_path)
+                .map_err(|e| format!("Cannot open the selected ISO file: {e}"))?;
+            let mut header = vec![0u8; 32774];
+            f.read_exact(&mut header)
+                .map_err(|_| "The selected file is too small to be an ISO image.".to_string())?;
+            if !iso9660_magic_ok(&header) {
+                return Err("The selected file is not a valid ISO image.".into());
+            }
+        }
+        let file_name = Path::new(iso_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| is_iso_filename(n))
+            .ok_or("The selected ISO file has no valid file name.")?;
+        // Mount read-only and inspect BEFORE erasing anything.
+        // The guard dismounts on EVERY exit (success, failure,
+        // panic) but only a mount Bootra created; a user's
+        // pre-mounted ISO is reused and left alone.
+        let mount_out = ps_helper(
+            "MountIso",
+            &[("BOOTRA_ISO_PATH", iso_path.to_string())],
+            "Mount ISO to extract its files",
+            log,
+        )
+        .map_err(|e| format!("Could not mount the ISO file. It may be damaged.\n{e}"))?;
+        let (mount_root, was_mounted) = parse_iso_mount_output(&mount_out)
+            .ok_or("Mounted ISO has no usable volume path.")?;
+        let _mount_guard = IsoMountGuard {
+            iso_path: iso_path.to_string(),
+            owned: !was_mounted,
+            log: log.clone(),
+        };
+        progress(single_progress_pct(false, SinglePhase::Prep, 1, 1), single_phase_code(SinglePhase::Prep));
+        // Mount guard dismounts on the cancel path too (drop).
+        check_cancel(cancel)?;
+        prepare_single_mounted(
+            snapshot,
+            &effective,
+            iso_path,
+            &file_name,
+            &mount_root,
+            disk.size,
+            log,
+            progress,
+            cancel,
+        )
+    }
+
+    /// Single write, one partition: validate everything and
+    /// prepare any DISM work (split/convert/injection) BEFORE the
+    /// erase, then partition once, format FAT32 once, extract,
+    /// install Legacy boot code, verify Single files only.
+    fn prepare_single_mounted(
+        snapshot: &DiskSnapshot,
+        effective: &Settings,
+        _iso_path: &str,
+        file_name: &str,
+        mount_root: &str,
+        disk_size: i64,
+        log: Log,
+        progress: &ProgressFn,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        check_cancel(cancel)?;
+        let src_root = PathBuf::from(mount_root);
+        let wim_candidates = [
+            "sources\\boot.wim",
+            "x64\\sources\\boot.wim",
+            "x86\\sources\\boot.wim",
+            "boot\\boot.wim",
+        ];
+        let wim_rel = wim_candidates
+            .iter()
+            .find(|rel| src_root.join(rel).is_file())
+            .ok_or("This ISO has no Windows/WinPE boot image (boot.wim), so it cannot be written as a bootable Single drive. Use Multi for data ISOs.")?;
+        let prefix = if wim_rel.starts_with("x64\\") {
+            "x64\\"
+        } else if wim_rel.starts_with("x86\\") {
+            "x86\\"
+        } else {
+            ""
+        };
+        let has = |rel: &str| src_root.join(rel).is_file();
+        let is_setup = has("setup.exe")
+            || has(&format!("{prefix}setup.exe"))
+            || has(&format!("{prefix}sources\\setup.exe"))
+            || has(&format!("{prefix}sources\\install.wim"))
+            || has(&format!("{prefix}sources\\install.esd"))
+            || has(&format!("{prefix}sources\\install.swm"));
+        let iso_boot = SingleIsoBoot {
+            efi_x64: has("efi\\boot\\bootx64.efi"),
+            efi_ia32: has("efi\\boot\\bootia32.efi"),
+            efi_bcd: has("efi\\microsoft\\boot\\BCD"),
+            bootmgr: has("bootmgr"),
+            legacy_bcd: has("boot\\BCD"),
+            bootsect: has("boot\\bootsect.exe"),
+            is_setup,
+            legacy_windows: is_setup && !has("efi\\boot\\bootx64.efi") && !has("efi\\boot\\bootia32.efi"),
+        };
+        let plan = single_plan(effective.boot_mode, &iso_boot)?;
+        for note in &plan.notes {
+            log_line(log, note);
+        }
+        // Single uses one FAT32 partition (max 2 TiB on 512-byte sectors).
+        // Reject oversized drives before any DISM work or erase.
+        let est_part_size = ((disk_size.saturating_sub(2_097_152)) as u64) & !(1048576u64 - 1);
+        let Some(fat_layout) = fat32_layout(est_part_size) else {
+            return Err("This USB drive is too large or too small for a FAT32 Single partition (FAT32 supports up to 2 TB). Use Multi mode for drives over 2 TB. Nothing was changed on the drive.".into());
+        };
+        // Inventory before erase: size (including FAT32 cluster slack), large-file actions.
+        let mut files: Vec<(String, u64)> = Vec::new();
+        collect_tree_rel(&src_root, "", &mut files)?;
+        let total: u64 = files.iter().map(|f| f.1).sum();
+        let cluster_bytes = fat_layout.sectors_per_cluster * 512;
+        let required: u64 = files
+            .iter()
+            .map(|f| if f.1 == 0 { 0 } else { f.1.div_ceil(cluster_bytes) * cluster_bytes })
+            .sum();
+        if required.max(total) > est_part_size.saturating_sub(128 * 1024 * 1024) {
+            return Err("The ISO contents (including FAT32 cluster overhead) are larger than the USB drive. Nothing was changed on the drive.".into());
+        }
+        let mut split_jobs: Vec<(String, SingleFileAction)> = Vec::new();
+        for (rel, size) in &files {
+            match single_file_action(rel, *size) {
+                SingleFileAction::Copy => {}
+                action @ (SingleFileAction::SplitWim
+                | SingleFileAction::ConvertEsdThenSplit) => {
+                    split_jobs.push((rel.clone(), action))
+                }
+                SingleFileAction::Reject => {
+                    return Err(format!(
+                        "This ISO contains a file over 4 GB that cannot be stored on a FAT32 Single drive: {rel}. Nothing was changed on the drive; use Multi for this ISO."
+                    ));
+                }
+            }
+        }
+        let needs_injection = iso_boot.legacy_windows;
+        let needs_dism = !split_jobs.is_empty() || needs_injection;
+        let dism = if needs_dism {
+            Some(dism_path().ok_or(
+                "This ISO needs DISM (large install image and/or Windows 7 USB 3.0 support), but DISM was not found in the Windows system directory. Nothing was changed on the drive.",
+            )?)
+        } else {
+            None
+        };
+        // Temp workspace for DISM output, prepared pre-erase.
+        let temp = single_temp_dir()?;
+        let result = prepare_single_inner(
+            snapshot, effective, file_name, &src_root, wim_rel, prefix,
+            &iso_boot, &plan, &files, total, &split_jobs,
+            needs_injection, dism.as_deref(),
+            &temp, disk_size, log, progress, cancel,
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_single_inner(
+        snapshot: &DiskSnapshot,
+        effective: &Settings,
+        file_name: &str,
+        src_root: &Path,
+        wim_rel: &str,
+        prefix: &str,
+        iso_boot: &SingleIsoBoot,
+        plan: &SinglePlan,
+        files: &[(String, u64)],
+        total: u64,
+        split_jobs: &[(String, SingleFileAction)],
+        needs_injection: bool,
+        dism: Option<&Path>,
+        temp: &Path,
+        disk_size: i64,
+        log: Log,
+        progress: &ProgressFn,
+        cancel: &CancelFlag,
+    ) -> Result<(), String> {
+        let needs_dism = !split_jobs.is_empty() || needs_injection;
+        // Monotonic real percentage; 100 only after verification.
+        let last_pct = std::cell::Cell::new(0u32);
+        let last_stage = std::cell::Cell::new(u32::MAX);
+        let report = |phase: SinglePhase, done: u64, total: u64| {
+            let pct = single_progress_pct(needs_dism, phase, done, total);
+            let stage = single_phase_code(phase);
+            if pct > last_pct.get() || stage != last_stage.get() {
+                last_pct.set(pct.max(last_pct.get()));
+                last_stage.set(stage);
+                progress(last_pct.get(), stage);
+            }
+        };
+        // ---- DISM preparation, before touching the drive ----
+        // Verify temp free space upfront before running large DISM jobs.
+        if needs_dism {
+            let mut need_bytes: u64 = 0;
+            for (rel, action) in split_jobs {
+                let sz = files.iter().find(|(r, _)| r == rel).map(|f| f.1).unwrap_or(0);
+                // ESD -> WIM -> SWM can need ~3x image size; split WIM needs ~1.5x.
+                need_bytes = need_bytes.saturating_add(match action {
+                    SingleFileAction::ConvertEsdThenSplit => sz.saturating_mul(3).saturating_add(512 * 1024 * 1024),
+                    SingleFileAction::SplitWim => sz.saturating_mul(3) / 2 + 512 * 1024 * 1024,
+                    _ => 0,
+                });
+            }
+            if needs_injection {
+                let wim_sz = files.iter().find(|(r, _)| r.eq_ignore_ascii_case(wim_rel)).map(|f| f.1).unwrap_or(512 * 1024 * 1024);
+                need_bytes = need_bytes.saturating_add(wim_sz.saturating_mul(2).saturating_add(512 * 1024 * 1024));
+            }
+            if let Some(free) = raw::free_space_bytes(temp) {
+                if free < need_bytes {
+                    return Err(format!(
+                        "Not enough free space in {} for DISM preparation (need about {} MB, have {} MB). Free up space on the Windows drive and try again. Nothing was changed on the drive.",
+                        temp.display(),
+                        need_bytes / (1024 * 1024),
+                        free / (1024 * 1024),
+                    ));
+                }
+            }
+        }
+        let is_vol_guid = |p: &Path| p.to_string_lossy().starts_with(r"\\?\Volume{");
+        let mut split_parts: Vec<(PathBuf, String)> = Vec::new();
+        for (job_index, (rel, action)) in split_jobs.iter().enumerate() {
+            check_cancel(cancel)?;
+            report(SinglePhase::Dism, job_index as u64, (split_jobs.len() + needs_injection as usize) as u64);
+            let dism = dism.expect("dism checked");
+            let job_dir = temp.join(format!("split{job_index}"));
+            std::fs::create_dir_all(&job_dir)
+                .map_err(|e| format!("Cannot create temp folder: {e}"))?;
+            let dest_dir = rel
+                .rsplit_once('\\')
+                .map(|(dir, _)| dir.to_string())
+                .unwrap_or_default();
+            let mut src_image = src_root.join(rel);
+            if *action == SingleFileAction::ConvertEsdThenSplit {
+                log_line(log, "Converting install.esd to install.wim, then splitting for FAT32 (DISM)...");
+                let export_args = |src: &Path| {
+                    vec![
+                        "/Export-Image".into(),
+                        format!("/SourceImageFile:{}", src.display()),
+                        "/SourceIndex:*".into(),
+                        format!("/DestinationImageFile:{}", job_dir.join("install.wim").display()),
+                        "/Compress:max".into(),
+                        "/CheckIntegrity".into(),
+                    ]
+                };
+                if let Err(e) = run_dism_cancel(dism, cancel, &export_args(&src_image), log) {
+                    if is_cancelled_error(&e) || !is_vol_guid(&src_image) {
+                        return Err(e);
+                    }
+                    log_line(log, "DISM rejected the volume-GUID ISO path; copying install.esd to temp and retrying...");
+                    let local = job_dir.join("src-install.esd");
+                    copy_file_chunked(&src_image, &local, cancel, &mut |_| {})?;
+                    run_dism_cancel(dism, cancel, &export_args(&local), log)?;
+                    let _ = std::fs::remove_file(&local);
+                }
+            } else {
+                log_line(log, "Splitting install.wim for FAT32 (DISM)...");
+            }
+            if *action == SingleFileAction::ConvertEsdThenSplit {
+                src_image = job_dir.join("install.wim");
+            }
+            let split_args = |src: &Path| {
+                vec![
+                    "/Split-Image".into(),
+                    format!("/ImageFile:{}", src.display()),
+                    format!("/SWMFile:{}", job_dir.join("install.swm").display()),
+                    format!("/FileSize:{SINGLE_SPLIT_MB}"),
+                ]
+            };
+            if let Err(e) = run_dism_cancel(dism, cancel, &split_args(&src_image), log) {
+                if is_cancelled_error(&e) || *action == SingleFileAction::ConvertEsdThenSplit || !is_vol_guid(&src_image) {
+                    return Err(e);
+                }
+                log_line(log, "DISM rejected the volume-GUID ISO path; copying install.wim to temp and retrying...");
+                let local = job_dir.join("src-install.wim");
+                copy_file_chunked(&src_image, &local, cancel, &mut |_| {})?;
+                run_dism_cancel(dism, cancel, &split_args(&local), log)?;
+                let _ = std::fs::remove_file(&local);
+            }
+            let _ = std::fs::remove_file(job_dir.join("install.wim"));
+            for part in collect_split_parts(&job_dir)? {
+                split_parts.push((part, dest_dir.clone()));
+            }
+        }
+        let mut modified_boot_wim: Option<PathBuf> = None;
+        if needs_injection {
+            check_cancel(cancel)?;
+            report(SinglePhase::Dism, split_jobs.len() as u64, (split_jobs.len() + 1) as u64);
+            let dism = dism.expect("dism checked");
+            log_line(log, "Preparing Windows 7 USB 3.0 support in boot.wim (DISM)...");
+            let work_wim = temp.join("boot.wim");
+            std::fs::copy(src_root.join(wim_rel), &work_wim)
+                .map_err(|e| format!("Cannot copy boot.wim for preparation: {e}. Nothing was changed on the drive."))?;
+            if let Ok(mut perm) = std::fs::metadata(&work_wim).map(|m| m.permissions()) {
+                perm.set_readonly(false);
+                let _ = std::fs::set_permissions(&work_wim, perm);
+            }
+            let mount_dir = temp.join("wimmount");
+            std::fs::create_dir_all(&mount_dir)
+                .map_err(|e| format!("Cannot create DISM mount folder: {e}"))?;
+            // /English ensures consistent Index/Bootable/Yes parsing on non-English hosts.
+            let info = hidden_command(dism)
+                .args(["/English", "/Get-ImageInfo", &format!("/ImageFile:{}", work_wim.display())])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let boot_index = dism_bootable_index(&info);
+            if let Err(e) = run_dism_cancel(dism, cancel, &[
+                "/Mount-Image".into(),
+                format!("/ImageFile:{}", work_wim.display()),
+                format!("/Index:{boot_index}"),
+                format!("/MountDir:{}", mount_dir.display()),
+            ], log) {
+                unmount_wim_discard(dism, &mount_dir, log);
+                return Err(e);
+            }
+            let inject = (|| -> Result<(), String> {
+                let system32 = mount_dir.join("Windows\\System32");
+                std::fs::create_dir_all(&system32)
+                    .map_err(|e| format!("Cannot write into boot.wim: {e}"))?;
+                for (name, bytes) in [
+                    ("winpeshl.ini", winpeshl_ini_content().into_bytes()),
+                    ("BootraMount64.exe", MOUNT_64.to_vec()),
+                    ("BootraMount32.exe", MOUNT_32.to_vec()),
+                    ("Bootra.ini", start_config_content(effective).into_bytes()),
+                    ("Bootra.env", b"single=1\n".to_vec()),
+                ] {
+                    std::fs::write(system32.join(name), bytes)
+                        .map_err(|e| format!("Cannot write {name} into boot.wim: {e}"))?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = inject {
+                unmount_wim_discard(dism, &mount_dir, log);
+                return Err(format!("{e}. Nothing was changed on the drive."));
+            }
+            if let Err(e) = run_dism_cancel(dism, cancel, &[
+                "/Unmount-Image".into(),
+                format!("/MountDir:{}", mount_dir.display()),
+                "/Commit".into(),
+            ], log) {
+                unmount_wim_discard(dism, &mount_dir, log);
+                return Err(e);
+            }
+            modified_boot_wim = Some(work_wim);
+        }
+        let bypass = effective.win11_bypass && iso_boot.is_setup;
+        let iso_has_unattend = src_root.join("autounattend.xml").is_file();
+        if bypass && iso_has_unattend {
+            log_line(log, "Warning: this ISO already has autounattend.xml, so the Windows 11 bypass was not added (the ISO file is kept as-is).");
+        }
+
+        // ---- One partition, formatted once ----
+        log_line(
+            log,
+            &format!(
+                "Single mode: writing {file_name} ({} files, {} MB) to one FAT32 partition.",
+                files.len(),
+                total / 1_000_000
+            ),
+        );
+        // Last checkpoint before the destructive erase.
+        check_cancel(cancel)?;
+        report(SinglePhase::PartitionFormat, 0, 2);
+        let (partition, offset, part_size) = partition_single_disk(snapshot, effective, log)?;
+        // fix5: MBR code goes in NOW, while no formatted volume
+        // exists (the Multi order). Writing sector 0 raw while
+        // the volume was mounted let Windows' cached sector 0
+        // win on flush, leaving a drive that hung at a blinking
+        // cursor. single_sector0 also forces the active flag.
+        if plan.legacy {
+            install_single_mbr_code(snapshot, effective, partition, offset, part_size, log)?;
+        }
+        report(SinglePhase::PartitionFormat, 1, 2);
+        let letter = format_single_partition(snapshot, effective, partition, offset, part_size, disk_size, log)
+            .map_err(|e| format!("{e}\nThe drive has one partition but formatting did not finish. Run Single Write again."))?;
+        report(SinglePhase::PartitionFormat, 2, 2);
+        let mut letter = letter;
+        let mut dest_root = PathBuf::from(format!("{letter}:\\"));
+        assert_letter_write_ready(snapshot, &letter, partition, log)?;
+        // Partition/format are brief and uninterruptible; a cancel
+        // pressed during them lands here, before extraction.
+        check_cancel(cancel)?;
+
+        // ---- Extract ----
+        let skip_rel = |rel: &str| -> bool {
+            let lower = rel.replace('/', "\\").to_ascii_lowercase();
+            if lower == SINGLE_MARKER.to_ascii_lowercase() {
+                return true;
+            }
+            if split_jobs
+                .iter()
+                .any(|(rel, _)| lower == rel.replace('/', "\\").to_ascii_lowercase())
+            {
+                return true;
+            }
+            if modified_boot_wim.is_some() && lower == wim_rel.to_ascii_lowercase() {
+                return true;
+            }
+            if bypass && !iso_has_unattend && lower == "autounattend.xml" {
+                return true;
+            }
+            false
+        };
+        // Real denominator: every byte actually copied to the
+        // drive (extracted files + split parts + prepared
+        // boot.wim), so the % never jumps or stalls at a fake
+        // value during the one big install image.
+        let mut copy_total: u64 = files
+            .iter()
+            .filter(|(rel, _)| !skip_rel(rel))
+            .map(|f| f.1)
+            .sum();
+        for (part, _) in &split_parts {
+            copy_total += std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+        }
+        if let Some(work_wim) = &modified_boot_wim {
+            copy_total += std::fs::metadata(work_wim).map(|m| m.len()).unwrap_or(0);
+        }
+        let mut copied: u64 = 0;
+        let mut last_log_pct: u64 = 0;
+        report(SinglePhase::Extract, 0, copy_total);
+        let extract = extract_tree_filtered(src_root, &dest_root, &skip_rel, cancel, &mut |bytes| {
+            copied += bytes;
+            report(SinglePhase::Extract, copied, copy_total);
+            let pct = if copy_total > 0 { copied * 100 / copy_total } else { 100 };
+            if pct >= last_log_pct + 10 {
+                last_log_pct = pct;
+                log_line(log, &format!("Extracting ISO files... {pct}%"));
+            }
+        });
+        if let Err(e) = extract {
+            if is_cancelled_error(&e) {
+                return Err(e);
+            }
+            return Err(format!(
+                "{e}\nExtraction did not finish; the drive is not bootable yet. Run Single Write again."
+            ));
+        }
+        // Split install parts into sources.
+        if !split_parts.is_empty() {
+            for (part, dest_dir) in &split_parts {
+                let sources = dest_root.join(dest_dir);
+                std::fs::create_dir_all(&sources)
+                    .map_err(|e| format!("Cannot create {}: {e}", sources.display()))?;
+                let name = part.file_name().unwrap_or_default();
+                check_cancel(cancel)?;
+                copy_file_chunked(part, &sources.join(name), cancel, &mut |bytes| {
+                    copied += bytes;
+                    report(SinglePhase::Extract, copied, copy_total);
+                })
+                .map_err(|e| if is_cancelled_error(&e) { e } else { format!("Cannot write {}: {e}", name.to_string_lossy()) })?;
+            }
+            log_line(log, "Split install image written (install.swm parts).");
+        }
+        if let Some(work_wim) = &modified_boot_wim {
+            let dest = dest_root.join(wim_rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+            }
+            check_cancel(cancel)?;
+            copy_file_chunked(work_wim, &dest, cancel, &mut |bytes| {
+                copied += bytes;
+                report(SinglePhase::Extract, copied, copy_total);
+            })
+            .map_err(|e| if is_cancelled_error(&e) { e } else { format!("Cannot write prepared boot.wim: {e}") })?;
+        }
+        if bypass && !iso_has_unattend {
+            write_file(&dest_root.join("autounattend.xml"), single_bypass_unattend(if prefix == "x86\\" || (iso_boot.efi_ia32 && !iso_boot.efi_x64) { "x86" } else { "amd64" }).as_bytes(), log)?;
+        }
+        write_file(&dest_root.join(SINGLE_MARKER), single_marker_content(file_name).as_bytes(), log)?;
+
+        // ---- Legacy boot code: native PBR, then prove
+        // sector 0 + PBR by reading them back (fix5) ----
+        // Run BEFORE write_drive_icon_files so SHChangeNotify does
+        // not prompt Explorer to open the volume right before locking.
+        check_cancel(cancel)?;
+        report(SinglePhase::Finish, 0, 2);
+        if plan.legacy {
+            letter = install_single_pbr_and_verify(snapshot, effective, src_root, &letter, partition, offset, part_size, log)?;
+            dest_root = PathBuf::from(format!("{letter}:\\"));
+            if iso_boot.legacy_windows {
+                enable_bcd_testsigning(&dest_root, log);
+            }
+        }
+        write_drive_icon_files(&dest_root, log)?;
+
+        // ---- Verify Single files only ----
+        check_cancel(cancel)?;
+        if effective.verify_after_write {
+            for rel in single_verify_paths(plan, iso_boot, prefix, wim_rel) {
+                let path = dest_root.join(&rel);
+                let ok = std::fs::metadata(&path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false);
+                if !ok {
+                    return Err(format!(
+                        "Verification failed: {} missing or incomplete. Run Single Write again to rewrite the drive.",
+                        path.display()
+                    ));
+                }
+            }
+            if iso_boot.is_setup {
+                let install_ok = ["install.wim", "install.esd", "install.swm"]
+                    .iter()
+                    .any(|n| dest_root.join(format!("{prefix}sources\\{n}")).is_file());
+                if !install_ok {
+                    return Err(
+                        "Verification failed: install image missing after extraction. Run Single Write again to rewrite the drive."
+                            .into(),
+                    );
+                }
+            }
+            log_line(log, "Single drive verified (one partition, boot files present).");
+        }
+        report(SinglePhase::Finish, 2, 2);
+        progress(100, 5); // Done
+        log_line(
+            log,
+            &format!("Done. This drive now boots {file_name} directly ({letter}:, one partition)."),
+        );
+        Ok(())
+    }
+
+    fn collect_tree_rel(root: &Path, rel_dir: &str, out: &mut Vec<(String, u64)>) -> Result<(), String> {
+        let entries = std::fs::read_dir(root)
+            .map_err(|e| format!("Cannot read {}: {e}", root.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Cannot read ISO contents: {e}"))?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = if rel_dir.is_empty() { name } else { format!("{rel_dir}\\{name}") };
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            } else if meta.is_dir() {
+                collect_tree_rel(&path, &rel, out)?;
+            } else if meta.is_file() {
+                out.push((rel, meta.len()));
+            }
+        }
+        Ok(())
+    }
+
+    fn dism_path() -> Option<PathBuf> {
+        let sysdir = raw::system_directory()?;
+        let dism = sysdir.join("Dism.exe");
+        if dism.is_file() { Some(dism) } else { None }
+    }
+
+    /// DISM with cooperative cancellation: the child is polled
+    /// and killed on cancel (DISM prep runs before the erase, so
+    /// killing it cannot harm the drive; temp files are removed
+    /// by the caller). Output is captured as before.
+    /// Best-effort discard of a mounted WIM image after an error or
+    /// user cancel (always uses an uncancelled call so it actually runs).
+    fn unmount_wim_discard(dism: &Path, mount_dir: &Path, log: Log) {
+        log_line(log, "Cleaning up mounted boot.wim (DISM /Unmount-Image /Discard)...");
+        let fresh: CancelFlag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _ = run_dism_cancel(
+            dism,
+            &fresh,
+            &[
+                "/Unmount-Image".into(),
+                format!("/MountDir:{}", mount_dir.display()),
+                "/Discard".into(),
+            ],
+            log,
+        );
+    }
+
+    fn run_dism_cancel(dism: &Path, cancel: &CancelFlag, args: &[String], log: Log) -> Result<(), String> {
+        use std::io::Read;
+        check_cancel(cancel)?;
+        log_line(log, &format!("DISM {}", args.first().cloned().unwrap_or_default()));
+        let mut child = hidden_command(dism)
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("DISM failed to start: {e}. Nothing was changed on the drive."))?;
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout.take() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr.take() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if cancel_requested(cancel) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader.join();
+                        let _ = err_reader.join();
+                        return Err(CANCELLED_ERROR.into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(e) => {
+                    let _ = reader.join();
+                    let _ = err_reader.join();
+                    return Err(format!("DISM failed: {e}. Nothing was changed on the drive."));
+                }
+            }
+        };
+        let out = reader.join().unwrap_or_default();
+        let err = err_reader.join().unwrap_or_default();
+        if !status.success() {
+            let mut detail = meaningful_error_text(&String::from_utf8_lossy(&out));
+            if detail.is_empty() {
+                detail = meaningful_error_text(&String::from_utf8_lossy(&err));
+            }
+            return Err(format!(
+                "DISM {} failed (exit code {}). Nothing was changed on the drive.\n{detail}",
+                args.first().cloned().unwrap_or_default(),
+                status.code().unwrap_or(-1)
+            ));
+        }
+        Ok(())
+    }
+
+    fn collect_split_parts(temp: &Path) -> Result<Vec<PathBuf>, String> {
+        let mut parts: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(temp).map_err(|e| format!("Cannot read DISM output: {e}"))? {
+            let entry = entry.map_err(|e| format!("Cannot read DISM output: {e}"))?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("install") && name.ends_with(".swm") {
+                if entry.metadata().map(|m| m.len()).unwrap_or(0) > FAT32_MAX_FILE_BYTES {
+                    return Err("DISM produced a split part over 4 GB. Nothing was changed on the drive.".into());
+                }
+                parts.push(entry.path());
+            }
+        }
+        parts.sort();
+        if parts.is_empty() || !parts.iter().any(|p| p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("install.swm")).unwrap_or(false)) {
+            return Err("DISM did not produce install.swm. Nothing was changed on the drive.".into());
+        }
+        Ok(parts)
+    }
+
+    fn single_temp_dir() -> Result<PathBuf, String> {
+        let sysdir = raw::system_directory()
+            .ok_or("Windows system directory not found; operation stopped.")?;
+        let temp_root = sysdir.parent().map(|w| w.join("Temp")).unwrap_or_else(|| sysdir.join("Temp"));
+        for ancestor in temp_root.ancestors() {
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => {
+                    return Err(
+                        "System temp folder is not a plain directory; operation stopped.".into(),
+                    );
+                }
+            }
+            if ancestor.parent().is_none() {
+                break;
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = temp_root.join(format!("BootraSingle-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| format!("Cannot create temp folder: {e}"))?;
+        Ok(dir)
+    }
+
+    /// Partition step for Single: clear/initialize and create the
+    /// ONE partition, letterless and unformatted.
+    fn partition_single_disk(
+        snapshot: &DiskSnapshot,
+        settings: &Settings,
+        log: Log,
+    ) -> Result<(i64, u64, u64), String> {
+        let disk = assert_disk_identity(snapshot, log)?;
+        log_line(
+            log,
+            &format!("Writing USB drive: {} - disk {}", disk.friendly_name, disk.number.unwrap_or(-1)),
+        );
+        let out = ps_helper_for_disk(
+            snapshot,
+            "PartitionDisk",
+            &[
+                ("BOOTRA_DISK_NUMBER", snapshot.number.to_string()),
+                ("BOOTRA_PARTITION_STYLE", settings.partition_style.as_str().into()),
+                ("BOOTRA_LAYOUT", "Single".into()),
+            ],
+            "Create one partition on the USB drive",
+            log,
+        )?;
+        let value = parse_json(&out, "partition result")?;
+        let partition = value.i64_field("Partition");
+        let offset = value.i64_field("Offset");
+        let size = value.i64_field("Size");
+        if partition <= 0 || offset != 1_048_576 || size <= 0 {
+            return Err(format!(
+                "Partitioning reported an unexpected layout (partition {partition} at {offset}, size {size}); operation stopped. Run Single Write again."
+            ));
+        }
+        log_line(log, "One partition created for the whole drive.");
+        Ok((partition, offset as u64, size as u64))
+    }
+
+    /// Format the one Single partition FAT32 once and assign its
+    /// letter. Over 32 GB Windows refuses FAT32,
+    /// so the format sectors are written raw (pure generation in
+    /// lib.rs) and only the letter assignment uses PowerShell.
+    fn format_single_partition(
+        snapshot: &DiskSnapshot,
+        _settings: &Settings,
+        partition: i64,
+        offset: u64,
+        part_size: u64,
+        _disk_size: i64,
+        log: Log,
+    ) -> Result<String, String> {
+        assert_disk_identity(snapshot, log)?;
+        if part_size <= 32 * 1024 * 1024 * 1024 {
+            let out = ps_helper_for_disk(
+                snapshot,
+                "FormatPartitions",
+                &[
+                    ("BOOTRA_DISK_NUMBER", snapshot.number.to_string()),
+                    ("BOOTRA_LAYOUT", "Single".into()),
+                    ("BOOTRA_PARTITION", partition.to_string()),
+                    ("BOOTRA_DATA_LABEL", DATA_VOLUME_LABEL.into()),
+                ],
+                "Format the drive FAT32 (once)",
+                log,
+            )?;
+            let letter = parse_json(&out, "format result")?.str_field("Letter");
+            if letter.len() != 1 || !letter.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err("Unexpected drive letter after formatting; operation stopped. Run Single Write again.".into());
+            }
+            assert_letter_belongs_to_disk(&letter, snapshot.number, Some(partition), log)?;
+            log_line(log, &format!("Drive formatted FAT32 once: {letter}:"));
+            return Ok(letter);
+        }
+        // Raw FAT32 format for large drives.
+        let layout = fat32_layout(part_size)
+            .ok_or("This drive is too large or too small for a FAT32 Single partition.")?;
+        let volume_id = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0xB007))
+            ^ 0xB007_AA55;
+        assert_disk_identity(snapshot, log)?;
+        let drive = raw::open_physical_drive(snapshot.number)
+            .map_err(|e| format!("FAT32 format: {e}"))?;
+        // Zero both FATs and the root cluster, then write the
+        // generated format sectors.
+        let fat_bytes = layout.fat_sectors * 512;
+        let zero = vec![0u8; 1024 * 1024];
+        let zero_region = |start: u64, len: u64| -> Result<(), String> {
+            let mut done = 0u64;
+            while done < len {
+                let chunk = ((len - done).min(zero.len() as u64)) as usize;
+                raw::write_at(&drive, offset + start + done, &zero[..chunk])
+                    .map_err(|e| format!("FAT32 format: {e}"))?;
+                done += chunk as u64;
+            }
+            Ok(())
+        };
+        zero_region(layout.reserved_sectors * 512, fat_bytes * 2)?;
+        zero_region(
+            (layout.reserved_sectors + 2 * layout.fat_sectors) * 512,
+            layout.sectors_per_cluster * 512,
+        )?;
+        for (rel_offset, bytes) in fat32_format_writes(&layout, DATA_VOLUME_LABEL, volume_id) {
+            raw::write_at(&drive, offset + rel_offset, &bytes)
+                .map_err(|e| format!("FAT32 format: {e}"))?;
+        }
+        drop(drive);
+        let letter = assign_letter(snapshot, partition, "Assign drive letter to the Single partition", log)?;
+        log_line(log, &format!("Drive formatted FAT32 once: {letter}:"));
+        Ok(letter)
+    }
+
+    /// Legacy MBR code for Single, written right after
+    /// partitioning and BEFORE formatting (fix5), while no
+    /// formatted volume exists - the same order Multi uses.
+    /// Writing sector 0 raw while the volume was mounted let
+    /// Windows' cached sector 0 win on flush: fix4 said Done
+    /// but the drive hung at a blinking cursor. single_sector0
+    /// also forces the active flag on this partition.
+    fn install_single_mbr_code(
+        snapshot: &DiskSnapshot,
+        settings: &Settings,
+        partition: i64,
+        offset: u64,
+        part_size: u64,
+        log: Log,
+    ) -> Result<(), String> {
+        assert_disk_identity(snapshot, log)?;
+        let layout = raw::partition_layout_native(snapshot.number)?;
+        if layout.len() != 1 || layout[0].1 != offset as i64 {
+            return Err("Legacy boot write stopped: partition layout changed. Run Single Write again.".into());
+        }
+        let _ = partition;
+        let drive = raw::open_physical_drive(snapshot.number)
+            .map_err(|e| format!("Legacy boot write: {e}"))?;
+        let sector0 = raw::read_sectors(&drive, 0, 1)
+            .map_err(|e| format!("Legacy boot write, reading sector 0: {e}"))?;
+        let new_sector0 = single_sector0(&sector0, settings.partition_style, offset, part_size);
+        raw::write_sectors(&drive, 0, &new_sector0)
+            .map_err(|e| format!("Legacy boot write, sector 0: {e}"))?;
+        let check = raw::read_sectors(&drive, 0, 1)
+            .map_err(|e| format!("Legacy boot write, verifying sector 0: {e}"))?;
+        if !single_sector0_ok(&check, offset) {
+            return Err("Legacy boot sector verification failed. Run Single Write again.".into());
+        }
+        log_line(log, "Legacy MBR boot code written and verified (active partition set).");
+        Ok(())
+    }
+
+    /// After extraction: install our native FAT32 PBR (stage 1
+    /// in the boot sector, stage 2 in reserved sectors 2..5;
+    /// loads BOOTMGR via its FAT chain). No bootsect.exe: the
+    /// ISO copy launched from the letterless volume-GUID mount
+    /// failed with os error 87 on KiA's machine (fix8). Written
+    /// with the letter removed so Windows' cached sectors cannot
+    /// revert them, then sector 0 + PBR + stage 2 are read back
+    /// and proven before the letter is restored.
+    fn install_single_pbr_and_verify(
+        snapshot: &DiskSnapshot,
+        settings: &Settings,
+        _src_root: &Path,
+        letter: &str,
+        partition: i64,
+        offset: u64,
+        part_size: u64,
+        log: Log,
+    ) -> Result<String, String> {
+        assert_letter_write_ready(snapshot, letter, partition, log)?;
+        log_line(log, "Installing Legacy boot sector (native)...");
+        // Lock + dismount BEFORE removing the letter and hold the
+        // handle through the raw write: Windows blocks raw sector
+        // writes to a mounted volume with error 5 (fix8 report),
+        // letter removal alone does not unmount it.
+        // The letter stays assigned; lock+dismount alone makes
+        // the raw write legal and prevents cached-sector revert.
+        // (Removing the letter via Storage while dismounted can
+        // itself fail, and is unnecessary.)
+        let volume_lock = raw::lock_and_dismount_volume(letter)?;
+        let _ = partition;
+        let install = (|| -> Result<(), String> {
+            assert_disk_identity(snapshot, log)?;
+            let drive = raw::open_physical_drive(snapshot.number)
+                .map_err(|e| format!("Legacy boot install: {e}"))?;
+            let existing = raw::read_sectors(&drive, offset / 512, 1)
+                .map_err(|e| format!("Legacy boot install, reading partition boot sector: {e}"))?;
+            let rsvd_sectors = u16::from_le_bytes([existing[14], existing[15]]);
+            if rsvd_sectors < 6 {
+                return Err(format!(
+                    "FAT32 reserved sector count is {rsvd_sectors} (need at least 6 for the Legacy boot loader). Run Single Write again."
+                ));
+            }
+            let backup_sec = u16::from_le_bytes([existing[50], existing[51]]);
+            let pbr = single_pbr_sector(&existing, offset);
+            raw::write_sectors(&drive, offset / 512, &pbr)
+                .map_err(|e| format!("Legacy boot install, writing partition boot sector: {e}"))?;
+            raw::write_sectors(&drive, offset / 512 + 2, &single_pbr_stage2_sectors())
+                .map_err(|e| format!("Legacy boot install, writing boot stage 2: {e}"))?;
+            if backup_sec >= 6 && backup_sec < rsvd_sectors {
+                raw::write_sectors(&drive, offset / 512 + backup_sec as u64, &pbr)
+                    .map_err(|e| format!("Legacy boot install, updating backup boot sector: {e}"))?;
+            }
+            let check = raw::read_sectors(&drive, offset / 512, 1)
+                .map_err(|e| format!("Legacy boot verify, reading partition boot sector: {e}"))?;
+            if !pbr_is_bootmgr_loader(&check) {
+                return Err("Verification failed: the partition boot sector is not the Bootra bootmgr loader, so Legacy boot would hang. Run Single Write again.".into());
+            }
+            if backup_sec >= 6 && backup_sec < rsvd_sectors {
+                let backup_check = raw::read_sectors(&drive, offset / 512 + backup_sec as u64, 1)
+                    .map_err(|e| format!("Legacy boot verify, reading backup boot sector: {e}"))?;
+                if backup_check != pbr {
+                    return Err("Verification failed: backup boot sector readback mismatch. Run Single Write again.".into());
+                }
+            }
+            let stage2 = raw::read_sectors(&drive, offset / 512 + 2, 4)
+                .map_err(|e| format!("Legacy boot verify, reading boot stage 2: {e}"))?;
+            if stage2 != single_pbr_stage2_sectors() {
+                return Err("Verification failed: boot stage 2 readback mismatch. Run Single Write again.".into());
+            }
+            let sector0 = raw::read_sectors(&drive, 0, 1)
+                .map_err(|e| format!("Legacy boot verify, reading sector 0: {e}"))?;
+            drop(drive);
+            if !single_sector0_ok(&sector0, offset) {
+                log_line(log, "Sector 0 was reverted by Windows; rewriting Legacy MBR code...");
+                install_single_mbr_code(snapshot, settings, partition, offset, part_size, log)?;
+            }
+            Ok(())
+        })();
+        drop(volume_lock); // unlock: volume remounts on next access
+        match install {
+            Ok(()) => {
+                log_line(log, "Legacy boot chain verified (MBR code, active partition, native bootmgr boot sector).");
+                Ok(letter.to_string())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Windows 7 PE: the test-signed xHCI driver only loads with
+    /// testsigning on in the BCD bootmgr reads.
+    fn enable_bcd_testsigning(dest_root: &Path, log: Log) {
+        let Some(sysdir) = raw::system_directory() else { return };
+        let bcdedit = sysdir.join("bcdedit.exe");
+        for rel in ["boot\\BCD", "efi\\microsoft\\boot\\BCD"] {
+            let store = dest_root.join(rel);
+            if !store.is_file() {
+                continue;
+            }
+            let out = hidden_command(&bcdedit)
+                .args(["/store", &store.to_string_lossy(), "/set", "{default}", "testsigning", "on"])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    log_line(log, &format!("Test-signing enabled in {rel} (Windows 7 USB 3.0 driver)."));
+                }
+                Ok(o) => {
+                    let detail = meaningful_error_text(&String::from_utf8_lossy(&o.stderr));
+                    log_line(log, &format!(
+                        "Warning: could not enable test-signing in {rel} (exit {}): {detail}; Windows 7 USB 3.0 support may not load.",
+                        o.status.code().unwrap_or(-1)
+                    ));
+                }
+                Err(e) => {
+                    log_line(log, &format!("Warning: could not run bcdedit for {rel} ({e}); Windows 7 USB 3.0 support may not load."));
+                }
+            }
+        }
+    }
+
+
+    /// Copy one file in 1 MiB chunks, reporting bytes as they
+    /// land so Single progress moves smoothly even inside the
+    /// one big install image. Returns bytes copied.
+    fn copy_file_chunked(
+        from: &Path,
+        to: &Path,
+        cancel: &CancelFlag,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, String> {
+        use std::io::{Read, Write};
+        let mut src = std::fs::File::open(from)
+            .map_err(|e| format!("Cannot read {}: {e}", from.display()))?;
+        let mut dst = std::fs::File::create(to)
+            .map_err(|e| format!("Cannot write {}: {e}", to.display()))?;
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut done: u64 = 0;
+        loop {
+            // Checked every 1 MiB chunk: cancel lands within a
+            // fraction of a second even inside install.wim.
+            // Flash safety (KiA: cancel must not damage the
+            // drive): never stop mid-chunk or mid-format; on
+            // cancel the partial file is flushed and synced and
+            // both handles close before returning, so the FAT32
+            // filesystem stays consistent and the drive is
+            // immediately reusable/removable. The partial file
+            // itself is rewritten from scratch on the next Write.
+            if cancel_requested(cancel) {
+                let _ = dst.flush();
+                let _ = dst.sync_all();
+                drop(dst);
+                drop(src);
+                return Err(CANCELLED_ERROR.into());
+            }
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| format!("Cannot read {}: {e}", from.display()))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .map_err(|e| format!("Cannot write {}: {e}", to.display()))?;
+            done += n as u64;
+            progress(n as u64);
+        }
+        dst.flush()
+            .map_err(|e| format!("Cannot write {}: {e}", to.display()))?;
+        // No per-file sync_all: 908 files x forced flush made a
+        // 3.4 GB extraction take ~11 minutes on KiA's flash.
+        // Windows write-back cache handles durability; the boot
+        // chain is read back and proven after extraction, and
+        // cancel still flushes+closes before returning.
+        Ok(done)
+    }
+
+    /// Copy src tree onto dest root with progress by bytes.
+    /// Skips Bootra-owned names at the root so extraction can never
+    /// clobber the marker, drive icon or boot mirror.
+    fn extract_tree_filtered(
+        src: &Path,
+        dest: &Path,
+        skip: &dyn Fn(&str) -> bool,
+        cancel: &CancelFlag,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<(), String> {
+        fn inner(
+            src: &Path,
+            dest: &Path,
+            rel_dir: &str,
+            skip: &dyn Fn(&str) -> bool,
+            cancel: &CancelFlag,
+            progress: &mut dyn FnMut(u64),
+        ) -> Result<(), String> {
+            let entries = std::fs::read_dir(src)
+                .map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
+            for entry in entries {
+                check_cancel(cancel)?;
+                let entry = entry.map_err(|e| format!("Cannot read ISO contents: {e}"))?;
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy().to_string();
+                let rel = if rel_dir.is_empty() {
+                    name_s.clone()
+                } else {
+                    format!("{rel_dir}\\{name_s}")
+                };
+                if skip(&rel) {
+                    continue;
+                }
+                let from = entry.path();
+                let to = dest.join(&name);
+                let meta = std::fs::symlink_metadata(&from)
+                    .map_err(|e| format!("Cannot read {}: {e}", from.display()))?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                } else if meta.is_dir() {
+                    std::fs::create_dir_all(&to)
+                        .map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
+                    inner(&from, &to, &rel, skip, cancel, progress)?;
+                } else if meta.is_file() {
+                    let n = copy_file_chunked(&from, &to, cancel, progress)
+                        .map_err(|e| if is_cancelled_error(&e) { e } else { format!("Cannot extract {}: {e}", from.display()) })?;
+                    if n != meta.len() {
+                        return Err(format!(
+                            "Extraction incomplete for {} (size mismatch).",
+                            from.display()
+                        ));
+                    }
+                    // Files on a mounted ISO are read-only and
+                    // fs::copy carries that over; extracted Setup
+                    // files must be writable (Rufus clears it too).
+                    if let Ok(mut perm) = std::fs::metadata(&to).map(|m| m.permissions()) {
+                        if perm.readonly() {
+                            perm.set_readonly(false);
+                            let _ = std::fs::set_permissions(&to, perm);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        inner(src, dest, "", skip, cancel, progress)
+    }
+
+    fn prepare_inner(snapshot: &DiskSnapshot, settings: &Settings, cfg_override: Option<&str>, log: Log) -> Result<Letters, String> {
+        preflight_powershell(log)?;
         let disk = assert_disk_identity(snapshot, log)?;
         let check = settings_valid(settings, disk.size);
         if !check.ok {
@@ -2156,11 +4107,11 @@ switch ($Mode) {
         }
         let write_result = (|| -> Result<(), String> {
             assert_letter_write_ready(snapshot, &letters.boot, letters.boot_partition, log)?;
-            write_boot_partition_files(&letters.boot, &letters.data, settings, log)?;
+            write_boot_partition_files(&letters.boot, &letters.data, settings, cfg_override, log)?;
             if settings.verify_after_write {
                 assert_letter_write_ready(snapshot, &letters.boot, letters.boot_partition, log)?;
                 assert_letter_write_ready(snapshot, &letters.data, letters.data_partition, log)?;
-                verify_boot_files(&letters.boot, &letters.data, settings, log)?;
+                verify_boot_files(&letters.boot, &letters.data, settings, cfg_override, log)?;
                 let data_root = PathBuf::from(format!("{}:\\", letters.data));
                 if read_marker_code(&data_root.join(DATA_MARKER)) != MarkerCode::Fixed {
                     return Err(
@@ -2169,6 +4120,9 @@ switch ($Mode) {
                 }
                 verify_drive_icon_files(&data_root)?;
             }
+            // Lock the mirror only now that verification has
+            // read it back successfully (fix13).
+            lock_data_mirror(&letters.data, log);
             Ok(())
         })();
         if let Err(e) = write_result {
@@ -2184,15 +4138,7 @@ switch ($Mode) {
                 "{e}\nThe drive is fully prepared, but the boot partition could not be hidden, so two drives may show in Explorer. Run Update boot files to hide it."
             )
         })?;
-        log_line(
-            log,
-            &format!(
-                "Done. Copy your Windows ISO files onto the BOOTRA drive ({}:, root folder).",
-                letters.data
-            ),
-        );
-        log_line(log, "Secure Boot must be off in the PC BIOS.");
-        Ok(())
+        Ok(letters)
     }
 
     /// Update, in update_steps() order: rewrite only the boot
@@ -2217,6 +4163,7 @@ switch ($Mode) {
         log: Log,
     ) -> Result<(), String> {
         let _guard = operation_guard()?;
+        preflight_powershell(log)?;
         let disk = assert_disk_identity(snapshot, log)?;
         // Update never changes partition style, so the MBR size cap
         // (a Prepare rule) must not block updating a large GPT drive
@@ -2234,6 +4181,11 @@ switch ($Mode) {
             )
         })?;
         let layout = find_prepared(snapshot, log, true)?;
+        if let Some(letter) = &layout.data_letter {
+            if PathBuf::from(format!("{letter}:\\bootra\\BootraSingle.env")).is_file() {
+                return Err("This is a Single-mode drive: it boots its extracted Windows directly. Multi Update would replace that with the Multi menu, so nothing was changed. To change it, write it again in the Single tab (or Prepare it in Multi, which erases it).".into());
+            }
+        }
         if !layout.data_first {
             log_line(log, "Note: this drive uses the old layout (boot partition first). Update keeps it working for Windows 8/10/11, but Windows 7 cannot see the data partition in this layout. To install Windows 7, run Prepare again (it erases the drive; copy your ISO files back afterwards).");
         }
@@ -2281,7 +4233,7 @@ switch ($Mode) {
             assert_letter_write_ready(snapshot, &letters.data, letters.data_partition, log)?;
             write_marker_file(&letters.data, log)?;
             assert_letter_write_ready(snapshot, &letters.boot, letters.boot_partition, log)?;
-            write_boot_partition_files(&letters.boot, &letters.data, settings, log)?;
+            write_boot_partition_files(&letters.boot, &letters.data, settings, None, log)?;
             // Migrate old labels (v0.4.2 and earlier); label only.
             if layout.boot_label != BOOT_VOLUME_LABEL {
                 set_volume_label(
@@ -2303,7 +4255,7 @@ switch ($Mode) {
             }
             if settings.verify_after_write {
                 assert_letter_write_ready(snapshot, &letters.boot, letters.boot_partition, log)?;
-                verify_boot_files(&letters.boot, &letters.data, settings, log)?;
+                verify_boot_files(&letters.boot, &letters.data, settings, None, log)?;
                 let data_root = PathBuf::from(format!("{}:\\", letters.data));
                 if read_marker_code(&data_root.join(DATA_MARKER)) != MarkerCode::Fixed {
                     return Err(
@@ -2312,6 +4264,7 @@ switch ($Mode) {
                 }
                 verify_drive_icon_files(&data_root)?;
             }
+            lock_data_mirror(&letters.data, log);
             Ok(())
         })();
         if let Err(e) = files_result {
@@ -2426,4 +4379,4 @@ switch ($Mode) {
         }
     }
 }
-pub use imp::{device_status, list_usb_disks, prepare, probe_bootra, relaunch_self, update_boot_files};
+pub use imp::{device_status, list_usb_disks, prepare, prepare_single, probe_bootra, relaunch_self, update_boot_files};

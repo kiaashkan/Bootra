@@ -1,6 +1,7 @@
 //! Native Win32 GUI (no external crates). Minimal, professional, compact:
 //! white background, near-black text, one accent, hairline borders,
-//! no decorative panels, no gradients. Fixed 560x650 logical window;
+//! no decorative panels, no gradients. Compact 520-wide logical window, 472 tall with log
+//! collapsed, 586 with log open;
 //! all coordinates/fonts scale by DPI so nothing clips. Dropdowns,
 //! buttons, switches and the log view are custom-drawn in the same
 //! design (no Windows-default control look).
@@ -38,6 +39,7 @@ const MSG_STATUS: u32 = WM_APP + 4;
 const MSG_UPDATE_CHECK: u32 = WM_APP + 5;
 const MSG_DL_PROGRESS: u32 = WM_APP + 6;
 const MSG_DL_DONE: u32 = WM_APP + 7;
+const MSG_SINGLE_PROGRESS: u32 = WM_APP + 8;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
@@ -92,15 +94,40 @@ const ID_VERIFY: i32 = 108;
 const ID_PREPARE: i32 = 109;
 const ID_UPDATE: i32 = 110;
 const ID_LOG: i32 = 111;
+const ID_LOG_COPY: i32 = 114;
+const ID_LOG_TOGGLE: i32 = 115;
+const ID_SECUREBOOT: i32 = 116;
 const ID_ABOUT: i32 = 112;
 const ID_CANCEL_DL: i32 = 113;
+const ID_TAB_MULTI: i32 = 120;
+const ID_TAB_SINGLE: i32 = 121;
+// Single tab controls: fully separate IDs/state from Multi.
+const ID_S_ISO_PATH: i32 = 301;
+const ID_S_BROWSE: i32 = 302;
+const ID_S_DISK_COMBO: i32 = 303;
+const ID_S_REFRESH: i32 = 304;
+const ID_S_STYLE: i32 = 305;
+const ID_S_BOOTMODE: i32 = 306;
+const ID_S_BYPASS: i32 = 307;
+const ID_S_VERIFY: i32 = 308;
+const ID_S_WRITE: i32 = 309;
+const ID_S_LOG: i32 = 310;
+const ID_S_LOG_COPY: i32 = 311;
+const ID_S_LOG_TOGGLE: i32 = 312;
+const ID_S_CANCEL: i32 = 313;
+const MULTI_IDS: [i32; 14] = [ID_DISK_COMBO, ID_REFRESH, ID_STATUS, ID_STYLE, ID_BOOTMODE, ID_TIMEOUT, ID_BYPASS, ID_SECUREBOOT, ID_VERIFY, ID_PREPARE, ID_UPDATE, ID_LOG, ID_LOG_COPY, ID_LOG_TOGGLE];
+const SINGLE_IDS: [i32; 13] = [ID_S_ISO_PATH, ID_S_BROWSE, ID_S_DISK_COMBO, ID_S_REFRESH, ID_S_STYLE, ID_S_BOOTMODE, ID_S_BYPASS, ID_S_VERIFY, ID_S_WRITE, ID_S_LOG, ID_S_LOG_COPY, ID_S_LOG_TOGGLE, ID_S_CANCEL];
 const ID_MODAL_OK: i32 = 201;
 const ID_MODAL_CANCEL: i32 = 202;
 const ID_MODAL_LINK: i32 = 203;
+const ID_MODAL_EXTRA: i32 = 204;
 
-const WIN_W: i32 = 560;
-const WIN_H: i32 = 650;
-const MARGIN: i32 = 32;
+const WIN_W: i32 = 520;
+/// Compact chic layout (KiA 2026-12-26): log collapsed by
+/// default, window grows only when the log is opened.
+const WIN_H_COLLAPSED: i32 = 540;
+const WIN_H_EXPANDED: i32 = 654;
+const MARGIN: i32 = 28;
 const CONTENT_W: i32 = WIN_W - 2 * MARGIN;
 
 #[repr(C)]
@@ -248,6 +275,8 @@ extern "system" {
     fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> *mut c_void;
     fn GetTextExtentPoint32W(hdc: Hdc, text: *const u16, len: i32, size: *mut Point) -> i32;
     fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+    fn CreateCompatibleBitmap(hdc: Hdc, w: i32, h: i32) -> *mut c_void;
+    fn BitBlt(dst: Hdc, x: i32, y: i32, w: i32, h: i32, src: Hdc, sx: i32, sy: i32, rop: u32) -> i32;
     fn DeleteDC(hdc: Hdc) -> i32;
     fn CreateDIBSection(hdc: Hdc, info: *const c_void, usage: u32,
                         bits: *mut *mut c_void, section: *mut c_void,
@@ -423,7 +452,7 @@ fn fit_scale_to_work_area() {
     let avail_h = (work.bottom - work.top).max(200);
     let avail_w = (work.right - work.left).max(200);
     let mut permille = SCALE_PERMILLE.load(std::sync::atomic::Ordering::Relaxed);
-    let need_h = (WIN_H + 40) * permille / 1000;
+    let need_h = (WIN_H_EXPANDED + 40) * permille / 1000;
     let need_w = (WIN_W + 20) * permille / 1000;
     if need_h > avail_h {
         permille = permille * avail_h / need_h;
@@ -472,8 +501,8 @@ const COL_BG: u32 = 0x00FF_FFFF;
 const COL_INK: u32 = 0x0011_1111;
 const COL_MUTED: u32 = 0x0066_6666;
 const COL_FAINT: u32 = 0x0099_9999;
-const COL_LINE: u32 = 0x00E3_E3_E3;
-const COL_FIELD: u32 = 0x00F7_F7_F7;
+const COL_LINE: u32 = 0x00EC_EC_EC;
+const COL_FIELD: u32 = 0x00FA_FA_FA;
 const COL_ACCENT: u32 = 0x0020_A0E8; // logo gold #E8A020
 const COL_ACCENT_SOFT: u32 = 0x00E0_F3FD; // pale gold #FDF3E0, selection tint
 
@@ -586,12 +615,13 @@ const EN_SETFOCUS: u32 = 0x0100;
 const EN_KILLFOCUS: u32 = 0x0200;
 const MSG_SET_KIND: u32 = WM_APP + 20;
 const MSG_LOG_APPEND: u32 = WM_APP + 21;
+const MSG_LOG_COPY_ALL: u32 = WM_APP + 23;
 const MSG_SET_WRAP: u32 = WM_APP + 22;
 const MSG_POPUP_INIT: u32 = WM_APP + 23;
 
-const COL_BORDER: u32 = 0x00D8_D8D8;
-const COL_BORDER_HOVER: u32 = 0x00B8_B8B8;
-const COL_HOVER_BG: u32 = 0x00F0_F0F0;
+const COL_BORDER: u32 = 0x00E2_E2_E2;
+const COL_BORDER_HOVER: u32 = 0x00C9_C9_C9;
+const COL_HOVER_BG: u32 = 0x00F5_F5_F5;
 const COL_ACCENT_DARK: u32 = 0x000A_7FC4; // darker gold #C47F0A (hover/pressed)
 const COL_DANGER: u32 = 0x0018_23B4; // RGB(180,35,24)
 const COL_DANGER_DARK: u32 = 0x0012_1B92; // RGB(146,27,18)
@@ -699,19 +729,25 @@ fn paint_begin(hwnd: Hwnd) -> (Hdc, PaintStruct) {
     (hdc, ps)
 }
 
-/// Invalidate only the thin progress track (logical y 542..545).
+/// Invalidate only the progress block (stage row + bar).
 /// The busy timer fires every 120 ms; invalidating the whole
 /// window there repainted every label and the logo each tick,
 /// which looked like the window shaking/flickering during a
 /// format. Controls repaint themselves on enable/disable.
-fn invalidate_progress(hwnd: Hwnd) {
+fn invalidate_progress(app: &App) {
+    // Only the progress block (stage row + bar) at its real
+    // position per tab. The old fixed rect (388..432) sat over
+    // the buttons after the compact redesign, repainting them
+    // every tick - the flicker/jumping KiA reported - while the
+    // bar itself updated in jumps.
+    let prog_y = if app.mode == AppMode::Multi { 488 } else { 466 };
     let rect = Rect {
         left: sc(MARGIN),
-        top: sc(540),
+        top: sc(prog_y - 4),
         right: sc(MARGIN + CONTENT_W),
-        bottom: sc(547),
+        bottom: sc(prog_y + 36),
     };
-    unsafe { InvalidateRect(hwnd, &rect, 0) };
+    unsafe { InvalidateRect(app.hwnd, &rect, 0) };
 }
 
 fn notify_parent(hwnd: Hwnd, code: u32) {
@@ -1208,7 +1244,7 @@ extern "system" fn popup_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lre
                     bottom: rect.bottom - 1,
                     ..rect
                 };
-                draw_round(hdc, frame, sc(8), COL_BG, COL_BORDER, 1);
+                draw_round(hdc, frame, sc(10), COL_BG, COL_BORDER, 1);
                 let item_h = sc(36);
                 let visible = st.visible(hwnd);
                 let scrollable = st.items.len() as i32 > visible;
@@ -1513,7 +1549,7 @@ impl ButtonState {
             return self.kind;
         }
         match unsafe { GetDlgCtrlID(hwnd) } {
-            ID_PREPARE | ID_MODAL_OK => 1,
+            ID_PREPARE | ID_MODAL_OK | ID_S_WRITE => 1,
             ID_ABOUT => 3,
             ID_REFRESH => 4,
             _ => 0,
@@ -1607,7 +1643,7 @@ extern "system" fn button_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lr
                     ..rect
                 };
                 if kind != 3 {
-                    draw_round(hdc, field, sc(8), bg, border, 1);
+                    draw_round(hdc, field, sc(10), bg, border, 1);
                 }
                 if st.focused && enabled {
                     let ring = Rect {
@@ -2005,6 +2041,10 @@ struct LogState {
     wrapped_width: i32,
     drag_thumb: bool,
     drag_dy: i32,
+    /// Text selection as (display line, char) anchor/focus.
+    sel_anchor: Option<(i32, i32)>,
+    sel_focus: Option<(i32, i32)>,
+    selecting: bool,
 }
 
 impl LogState {
@@ -2069,6 +2109,49 @@ impl LogState {
         self.wrapped = out.clone();
         self.wrapped_width = width;
         out
+    }
+    fn sel_range(&self) -> Option<((i32, i32), (i32, i32))> {
+        match (self.sel_anchor, self.sel_focus) {
+            (Some(a), Some(b)) if a != b => Some(if a < b { (a, b) } else { (b, a) }),
+            _ => None,
+        }
+    }
+    fn selected_text(&mut self, hwnd: Hwnd) -> Option<String> {
+        let ((l1, c1), (l2, c2)) = self.sel_range()?;
+        let hdc = unsafe { GetDC(hwnd) };
+        let lines = self.display_lines(hwnd, hdc);
+        unsafe { ReleaseDC(hwnd, hdc) };
+        let mut parts: Vec<String> = Vec::new();
+        for idx in l1..=l2 {
+            let Some(line) = lines.get(idx as usize) else { continue };
+            let chars: Vec<char> = line.chars().collect();
+            let start = if idx == l1 { (c1.max(0) as usize).min(chars.len()) } else { 0 };
+            let end = if idx == l2 { (c2.max(0) as usize).min(chars.len()) } else { chars.len() };
+            parts.push(chars[start..end.max(start)].iter().collect());
+        }
+        Some(parts.join("\r\n"))
+    }
+    /// Map a mouse point to (display line, char) for selection.
+    fn pos_at(&mut self, hwnd: Hwnd, x: i32, y: i32) -> (i32, i32) {
+        let hdc = unsafe { GetDC(hwnd) };
+        let lines = self.display_lines(hwnd, hdc);
+        let row = ((y - sc(6)) / self.line_height().max(1)).max(0);
+        let idx = (self.scroll + row).clamp(0, (lines.len() as i32 - 1).max(0));
+        let line = lines.get(idx as usize).cloned().unwrap_or_default();
+        let rel_x = x - sc(10);
+        let mut col = line.chars().count() as i32;
+        let mut prefix = String::new();
+        for (i, ch) in line.chars().enumerate() {
+            let w_before = measure_text(hdc, self.font as Hfont, &prefix);
+            prefix.push(ch);
+            let w_after = measure_text(hdc, self.font as Hfont, &prefix);
+            if rel_x < (w_before + w_after) / 2 {
+                col = i as i32;
+                break;
+            }
+        }
+        unsafe { ReleaseDC(hwnd, hdc) };
+        (idx, col)
     }
     fn max_scroll(&mut self, hwnd: Hwnd, hdc: Hdc) -> i32 {
         let total = self.display_lines(hwnd, hdc).len() as i32;
@@ -2149,12 +2232,17 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
             }
             WM_SETTEXT => {
                 let text = read_wide(l as *const u16);
-                st.lines = text
-                    .replace("\r\n", "\n")
-                    .split('\n')
-                    .map(|s| s.to_string())
-                    .collect();
+                st.lines = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    text.replace("\r\n", "\n")
+                        .split('\n')
+                        .map(|s| s.to_string())
+                        .collect()
+                };
                 st.scroll = 0;
+                st.sel_anchor = None;
+                st.sel_focus = None;
                 st.wrapped.clear();
                 st.wrapped_width = 0;
                 InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -2166,10 +2254,18 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 let was_at_bottom = st.scroll >= st.max_scroll(hwnd, hdc);
                 ReleaseDC(hwnd, hdc);
                 st.lines.push(line);
+                // Invalidate the wrap cache: without this the view
+                // kept painting the first (empty) wrapped snapshot
+                // forever while lines piled up unseen (KiA field
+                // report: log box empty at 38% writing).
+                st.wrapped.clear();
+                st.wrapped_width = 0;
                 if st.lines.len() > 2000 {
                     let drop_n = st.lines.len() - 2000;
                     st.lines.drain(..drop_n);
                     st.scroll = (st.scroll - drop_n as i32).max(0);
+                    st.sel_anchor = None;
+                    st.sel_focus = None;
                 }
                 if was_at_bottom {
                     let hdc = GetDC(hwnd);
@@ -2177,6 +2273,10 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                     ReleaseDC(hwnd, hdc);
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            MSG_LOG_COPY_ALL => {
+                copy_to_clipboard(hwnd, &st.lines.join("\r\n"));
                 0
             }
             WM_PAINT => {
@@ -2191,8 +2291,18 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                     ..rect
                 };
                 let border = if st.focused { COL_ACCENT } else { COL_BORDER };
-                draw_round(hdc, field, sc(8), COL_FIELD, border, 1);
+                draw_round(hdc, field, sc(10), COL_FIELD, border, 1);
                 let lines = st.display_lines(hwnd, hdc);
+                if lines.is_empty() {
+                    let hint = Rect {
+                        left: rect.left + sc(10),
+                        top: rect.top + sc(6),
+                        right: rect.right - sc(16),
+                        bottom: rect.top + sc(6) + st.line_height(),
+                    };
+                    text_in(hdc, "Log will appear here.", hint, st.font as Hfont, COL_FAINT,
+                            DT_LEFT | DT_SINGLELINE);
+                }
                 let visible = st.visible(hwnd);
                 let max_scroll = (lines.len() as i32 - visible).max(0);
                 st.scroll = st.scroll.clamp(0, max_scroll);
@@ -2209,6 +2319,22 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                         right: rect.right - sc(16),
                         bottom: top + lh,
                     };
+                    // Selection highlight behind the selected span.
+                    if let Some(((l1, c1), (l2, c2))) = st.sel_range() {
+                        if idx >= l1 && idx <= l2 {
+                            let chars: Vec<char> = lines[idx as usize].chars().collect();
+                            let start = if idx == l1 { (c1.max(0) as usize).min(chars.len()) } else { 0 };
+                            let end = if idx == l2 { (c2.max(0) as usize).min(chars.len()) } else { chars.len() };
+                            let pre: String = chars[..start].iter().collect();
+                            let sel: String = chars[start..end.max(start)].iter().collect();
+                            let sx = rect.left + sc(10) + measure_text(hdc, st.font as Hfont, &pre);
+                            let sw = measure_text(hdc, st.font as Hfont, &sel).max(sc(3));
+                            let hl = Rect { left: sx, top, right: (sx + sw).min(rect.right - sc(14)), bottom: top + lh };
+                            let brush = CreateSolidBrush(COL_ACCENT_SOFT);
+                            FillRect(hdc, &hl, brush);
+                            DeleteObject(brush);
+                        }
+                    }
                     text_in(
                         hdc,
                         &lines[idx as usize].clone(),
@@ -2217,6 +2343,16 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                         COL_INK,
                         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
+                }
+                {
+                    // Scrollbar track always visible; thumb when scrollable.
+                    let track = Rect {
+                        left: rect.right - sc(10),
+                        top: rect.top + sc(6),
+                        right: rect.right - sc(5),
+                        bottom: rect.bottom - sc(6),
+                    };
+                    draw_round(hdc, track, sc(2), COL_LINE, COL_LINE, 1);
                 }
                 if max_scroll > 0 {
                     let track_top = rect.top + sc(6);
@@ -2261,11 +2397,23 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                         }
                     }
+                } else {
+                    let pos = st.pos_at(hwnd, x, y);
+                    st.sel_anchor = Some(pos);
+                    st.sel_focus = Some(pos);
+                    st.selecting = true;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 0
             }
             WM_MOUSEMOVE => {
-                if st.drag_thumb {
+                if st.selecting {
+                    let x = (l & 0xFFFF) as i16 as i32;
+                    let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+                    st.sel_focus = Some(st.pos_at(hwnd, x, y));
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                } else if st.drag_thumb {
                     let y = ((l >> 16) & 0xFFFF) as i16 as i32;
                     let rect = client_rect(hwnd);
                     let hdc = GetDC(hwnd);
@@ -2285,6 +2433,7 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
             }
             WM_LBUTTONUP => {
                 st.drag_thumb = false;
+                st.selecting = false;
                 if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
@@ -2328,9 +2477,20 @@ extern "system" fn log_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 0
             }
             WM_CHAR => {
-                // Ctrl+C copies the whole log/text.
+                // Ctrl+C copies the selection, or the whole log
+                // when nothing is selected. Ctrl+A selects all.
                 if w == 3 {
-                    copy_to_clipboard(hwnd, &st.lines.join("\r\n"));
+                    let text = st.selected_text(hwnd).unwrap_or_else(|| st.lines.join("\r\n"));
+                    copy_to_clipboard(hwnd, &text);
+                } else if w == 1 {
+                    let hdc = GetDC(hwnd);
+                    let total = st.display_lines(hwnd, hdc).len() as i32;
+                    ReleaseDC(hwnd, hdc);
+                    if total > 0 {
+                        st.sel_anchor = Some((0, 0));
+                        st.sel_focus = Some((total - 1, i32::MAX / 2));
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 0
             }
@@ -2396,7 +2556,6 @@ struct App {
     updating: bool,
     progress_tick: u32,
     status_text: String,
-    log_file: Option<std::path::PathBuf>,
     refresh_gen: u64,
     status_gen: u64,
     /// Probe result for the current selection; None while a probe
@@ -2413,7 +2572,25 @@ struct App {
     pending_dpi: Option<u32>,
     pending_update: Option<UpdateCheckOutcome>,
     download_cancel: Arc<AtomicBool>,
+    /// Cooperative cancel for Single Write (KiA 2026-12-26).
+    op_cancel: CancelFlag,
+    cancelling: bool,
     download_pct: Option<u32>,
+    /// Real Single Write percentage while writing (fix5).
+    single_pct: Option<u32>,
+    /// Stage label shown left of the percentage (fix6).
+    progress_stage: &'static str,
+    /// Smoothed bar position, eases toward the real percentage.
+    display_pct: u32,
+    // Two independent modes (v0.8.0): separate state per tab.
+    mode: AppMode,
+    single_iso: Option<String>,
+    single_selection_lost: bool,
+    op_single: bool,
+    op_boot_mode: BootMode,
+    op_secure_boot: bool,
+    log_open: bool,
+    copy_feedback_ticks: u32,
 }
 
 impl App {
@@ -2457,20 +2634,55 @@ impl App {
             win11_bypass: unsafe { SendMessageW(self.ctl(ID_BYPASS), BM_GETCHECK, 0, 0) } == 1,
             verify_after_write: unsafe { SendMessageW(self.ctl(ID_VERIFY), BM_GETCHECK, 0, 0) }
                 == 1,
+            secure_boot: unsafe { SendMessageW(self.ctl(ID_SECUREBOOT), BM_GETCHECK, 0, 0) } == 1,
         })
     }
-    fn log(&mut self, line: &str) {
-        append_log(self.ctl(ID_LOG), line);
-        if let Some(path) = &self.log_file {
-            use std::io::Write as _;
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = writeln!(file, "{line}");
+    fn selected_single_disk(&self) -> Option<&DiskInfo> {
+        let combo = self.ctl(ID_S_DISK_COMBO);
+        if combo.is_null() { return None; }
+        let idx = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
+        if idx < 0 { None } else { self.disks.get(idx as usize) }
+    }
+    fn settings_single(&self) -> Settings {
+        let sel = |id: i32| unsafe { SendMessageW(self.ctl(id), CB_GETCURSEL, 0, 0) };
+        let state = SingleState {
+            settings: Settings {
+                boot_mode: match sel(ID_S_BOOTMODE) { 1 => BootMode::Uefi, 2 => BootMode::Legacy, _ => BootMode::Both },
+                partition_style: if sel(ID_S_STYLE) == 1 { PartitionStyle::Gpt } else { PartitionStyle::Mbr },
+                timeout_sec: 0,
+                win11_bypass: unsafe { SendMessageW(self.ctl(ID_S_BYPASS), BM_GETCHECK, 0, 0) } == 1,
+                verify_after_write: unsafe { SendMessageW(self.ctl(ID_S_VERIFY), BM_GETCHECK, 0, 0) } == 1,
+                secure_boot: true,
+            },
+            iso_path: self.single_iso.clone(),
+        };
+        state.effective_settings()
+    }
+    fn apply_mode(&self) {
+        // Fully independent tabs: the other mode's controls are
+        // hidden entirely, never just disabled.
+        let multi = self.mode == AppMode::Multi;
+        for id in MULTI_IDS { unsafe { ShowWindow(self.ctl(id), if multi { SW_SHOW } else { 0 }) }; }
+        for id in SINGLE_IDS { unsafe { ShowWindow(self.ctl(id), if multi { 0 } else { SW_SHOW }) }; }
+        // Cancel replaces Write only while a Single write runs.
+        unsafe { ShowWindow(self.ctl(ID_S_CANCEL), if multi || !self.busy || !self.op_single { 0 } else { SW_SHOW }) };
+        if !self.log_open {
+            for id in [ID_LOG, ID_LOG_COPY, ID_S_LOG, ID_S_LOG_COPY] {
+                unsafe { ShowWindow(self.ctl(id), 0) };
             }
         }
+        unsafe {
+            SendMessageW(self.ctl(ID_TAB_MULTI), MSG_SET_KIND, if multi { 1 } else { 4 }, 0);
+            SendMessageW(self.ctl(ID_TAB_SINGLE), MSG_SET_KIND, if multi { 4 } else { 1 }, 0);
+            InvalidateRect(self.hwnd, std::ptr::null(), 1);
+        }
+        self.refresh_action_state();
+        // Multi is one toggle row taller than Single.
+        resize_to_content(self);
+    }
+    fn log(&mut self, line: &str) {
+        // In-app log only (KiA: no log file anywhere).
+        append_log(self.ctl(if self.mode == AppMode::Single { ID_S_LOG } else { ID_LOG }), line);
     }
     fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
@@ -2481,13 +2693,23 @@ impl App {
             ID_BOOTMODE,
             ID_TIMEOUT,
             ID_BYPASS,
+            ID_SECUREBOOT,
             ID_VERIFY,
             ID_ABOUT,
+            ID_TAB_MULTI,
+            ID_TAB_SINGLE,
+            ID_S_BROWSE,
+            ID_S_DISK_COMBO,
+            ID_S_REFRESH,
+            ID_S_STYLE,
+            ID_S_BOOTMODE,
+            ID_S_BYPASS,
+            ID_S_VERIFY,
         ] {
             unsafe { EnableWindow(self.ctl(id), if busy { 0 } else { 1 }) };
         }
         self.refresh_action_state();
-        invalidate_progress(self.hwnd);
+        invalidate_progress(self);
     }
     /// Prepare only with a fresh list and a selected disk.
     /// Update additionally only when the read-only probe proved
@@ -2513,9 +2735,12 @@ impl App {
             has_selection,
             self.probe_state,
         );
+        let write = !self.busy && !self.refreshing && !self.list_stale
+            && self.selected_single_disk().is_some() && self.single_iso.is_some();
         unsafe {
             EnableWindow(self.ctl(ID_PREPARE), if prepare { 1 } else { 0 });
             EnableWindow(self.ctl(ID_UPDATE), if update { 1 } else { 0 });
+            EnableWindow(self.ctl(ID_S_WRITE), if write { 1 } else { 0 });
         }
     }
     /// Drop any probe result and make in-flight probe results
@@ -2547,8 +2772,12 @@ fn get_text(hwnd: Hwnd) -> String {
 }
 
 fn append_log(edit: Hwnd, line: &str) {
-    unsafe {
-        SendMessageW(edit, MSG_LOG_APPEND, 0, wide(line).as_ptr() as Lparam);
+    // Multi-line messages (full error detail) become separate log
+    // lines so nothing is hidden inside one truncated entry.
+    for part in line.replace("\r\n", "\n").split('\n') {
+        unsafe {
+            SendMessageW(edit, MSG_LOG_APPEND, 0, wide(part).as_ptr() as Lparam);
+        }
     }
 }
 
@@ -2589,33 +2818,82 @@ fn place(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
     unsafe { MoveWindow(hwnd, sc(x), sc(y), sc(w), sc(h), 1) };
 }
 
-/// Fixed compact layout on one grid: 32px margins, 12px gutters,
-/// two 242px columns for the dropdown pair, and a settings list
-/// below it (label column left, control column right-aligned).
-/// Every control audited inside the 560x650 client. Hierarchy:
+/// Compact chic layout (KiA 2026-12-26): 24px margins, tight
+/// rows, small inline header, collapsible log. Hierarchy:
 /// Prepare is the dominant primary action, Update a narrower
 /// secondary with muted subtext, Refresh quiet beside the drive
 /// selector, About a discreet ghost link aligned with the subtitle.
+fn win_h(app: &App) -> i32 {
+    // Multi has one extra toggle row (Secure Boot support).
+    let extra = if app.mode == AppMode::Multi { 36 } else { 0 };
+    (if app.log_open { WIN_H_EXPANDED } else { WIN_H_COLLAPSED }) + extra
+}
+
+/// Resize the window to the current (collapsed/expanded) height,
+/// keeping its position inside the work area.
+fn resize_to_content(app: &App) {
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let mut rect = Rect { left: 0, top: 0, right: sc(WIN_W), bottom: sc(win_h(&app)) };
+    unsafe { AdjustWindowRectExForDpi(&mut rect, style, 0, 0, current_dpi()) };
+    let (outer_w, outer_h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let mut cur = Rect::default();
+    unsafe { GetWindowRect(app.hwnd, &mut cur) };
+    let work = work_area();
+    let x = cur.left.clamp(work.left, (work.right - outer_w).max(work.left));
+    let y = cur.top.clamp(work.top, (work.bottom - outer_h).max(work.top));
+    unsafe { SetWindowPos(app.hwnd, std::ptr::null_mut(), x, y, outer_w, outer_h, 0x0014) };
+    layout(app);
+}
+
 fn layout(app: &App) {
     let x = MARGIN;
     let w = CONTENT_W;
-    place(app.ctl(ID_ABOUT), x + w - 52, 54, 52, 20);
-    place(app.ctl(ID_DISK_COMBO), x, 122, w - 96, 36);
-    place(app.ctl(ID_REFRESH), x + w - 84, 122, 84, 36);
-    place(app.ctl(ID_STATUS), x, 166, w, 18);
+    place(app.ctl(ID_ABOUT), x + w - 52, 40, 52, 18);
+    // Mode tabs: Multi | Single, fully independent.
+    let tab_w = (w - 8) / 2;
+    place(app.ctl(ID_TAB_MULTI), x, 72, tab_w, 36);
+    place(app.ctl(ID_TAB_SINGLE), x + tab_w + 8, 72, tab_w, 36);
     let col_w = (w - 12) / 2;
-    place(app.ctl(ID_STYLE), x, 260, col_w, 36);
-    place(app.ctl(ID_BOOTMODE), x + col_w + 12, 260, col_w, 36);
-    // Settings rows: timeout field + unit in the control column,
-    // switches right-aligned on the same right edge.
-    place(app.ctl(ID_TIMEOUT), x + 366, 312, 52, 20);
-    place(app.ctl(ID_BYPASS), x + w - 42, 356, 42, 32);
-    place(app.ctl(ID_VERIFY), x + w - 42, 408, 42, 32);
-    // Action row: shared height/baseline, primary wider than secondary.
-    place(app.ctl(ID_PREPARE), x, 482, 288, 48);
-    place(app.ctl(ID_UPDATE), x + 300, 482, w - 300, 48);
-    place(app.ctl(ID_LOG), x, 554, w, 72);
-    place(app.ctl(ID_CANCEL_DL), x + 300, 482, w - 300, 48);
+    // Multi tab.
+    place(app.ctl(ID_DISK_COMBO), x, 140, w - 92, 36);
+    place(app.ctl(ID_REFRESH), x + w - 84, 140, 84, 36);
+    place(app.ctl(ID_STATUS), x, 184, w, 16);
+    place(app.ctl(ID_STYLE), x, 226, col_w, 36);
+    place(app.ctl(ID_BOOTMODE), x + col_w + 12, 226, col_w, 36);
+    place(app.ctl(ID_TIMEOUT), x + w - 118, 276, 52, 24);
+    place(app.ctl(ID_BYPASS), x + w - 44, 312, 44, 28);
+    place(app.ctl(ID_SECUREBOOT), x + w - 44, 348, 44, 28);
+    place(app.ctl(ID_VERIFY), x + w - 44, 384, 44, 28);
+    place(app.ctl(ID_PREPARE), x, 428, 262, 46);
+    place(app.ctl(ID_UPDATE), x + 274, 428, w - 274, 46);
+    place(app.ctl(ID_CANCEL_DL), x + 274, 428, w - 274, 46);
+    // Single tab: ISO picker, own drive selector, own settings.
+    place(app.ctl(ID_S_ISO_PATH), x, 140, w - 104, 36);
+    place(app.ctl(ID_S_BROWSE), x + w - 96, 140, 96, 36);
+    place(app.ctl(ID_S_DISK_COMBO), x, 208, w - 92, 36);
+    place(app.ctl(ID_S_REFRESH), x + w - 84, 208, 84, 36);
+    place(app.ctl(ID_S_STYLE), x, 276, col_w, 36);
+    place(app.ctl(ID_S_BOOTMODE), x + col_w + 12, 276, col_w, 36);
+    place(app.ctl(ID_S_BYPASS), x + w - 44, 326, 44, 28);
+    place(app.ctl(ID_S_VERIFY), x + w - 44, 362, 44, 28);
+    place(app.ctl(ID_S_WRITE), x, 406, w, 46);
+    place(app.ctl(ID_S_CANCEL), x, 406, w, 46);
+    // Log toggle row + collapsible log panel (both tabs).
+    let log_y = if app.mode == AppMode::Multi { 524 } else { 502 };
+    for (toggle, copy, log) in [
+        (ID_LOG_TOGGLE, ID_LOG_COPY, ID_LOG),
+        (ID_S_LOG_TOGGLE, ID_S_LOG_COPY, ID_S_LOG),
+    ] {
+        place(app.ctl(toggle), x, log_y, 96, 24);
+        place(app.ctl(copy), x + w - 76, log_y, 76, 24);
+        place(app.ctl(log), x, log_y + 30, w, 106);
+        unsafe {
+            SetWindowTextW(
+                app.ctl(toggle),
+                wide(if app.log_open { "Hide log" } else { "Show log" }).as_ptr(),
+            );
+        }
+    }
     unsafe { InvalidateRect(app.hwnd, std::ptr::null(), 1) };
 }
 
@@ -2745,92 +3023,124 @@ fn paint(app: &App) {
         f_inc_update: 0,
         rgb_reserved: [0; 32],
     };
-    let hdc = unsafe { BeginPaint(app.hwnd, &mut ps) };
+    let real_hdc = unsafe { BeginPaint(app.hwnd, &mut ps) };
+    // Double-buffered: draw the whole frame off-screen, blit
+    // only the invalidated rect. No flicker on progress ticks.
+    let (mem_dc, mem_bmp, old_bmp) = unsafe {
+        let dc = CreateCompatibleDC(real_hdc);
+        let bmp = CreateCompatibleBitmap(real_hdc, sc(WIN_W), sc(win_h(app)));
+        let old = if dc.is_null() || bmp.is_null() {
+            std::ptr::null_mut()
+        } else {
+            SelectObject(dc, bmp)
+        };
+        (dc, bmp, old)
+    };
+    let buffered = !mem_dc.is_null() && !mem_bmp.is_null();
+    let hdc = if buffered { mem_dc } else { real_hdc };
     let f = &app.fonts;
     let x = MARGIN;
     let w = CONTENT_W;
+    let col_w = (w - 10) / 2;
 
-    fill(hdc, 0, 0, WIN_W, WIN_H, COL_BG);
-    // Header: logo left, title/subtitle beside it, version/About
-    // right-aligned on the same two baselines.
-    draw_logo(hdc, x, 14, 56);
-    draw_text(hdc, "Bootra", x + 68, 20, 200, 30, f.title, COL_INK,
+    fill(hdc, 0, 0, WIN_W, win_h(app), COL_BG);
+    // Compact header: small logo, title + subtitle inline,
+    // version/About right-aligned.
+    draw_logo(hdc, x, 14, 44);
+    draw_text(hdc, "Bootra", x + 56, 14, 200, 26, f.title, COL_INK,
               DT_LEFT | DT_SINGLELINE);
-    draw_text(hdc, &format!("v{APP_VERSION}"), x + w - 120, 28, 120, 18,
+    draw_text(hdc, &format!("v{APP_VERSION}"), x + w - 120, 16, 120, 16,
               f.label, COL_FAINT, DT_RIGHT | DT_SINGLELINE);
-    draw_text(hdc, "Prepare a USB drive. Copy ISO files onto it.",
-              x + 68, 54, w - 132, 20, f.subtitle, COL_MUTED,
+    draw_text(hdc, if app.mode == AppMode::Multi { "Prepare a USB drive. Copy ISO files onto it." } else { "Write one ISO to a USB drive." },
+              x + 56, 41, w - 110, 16, f.subtitle, COL_MUTED,
               DT_LEFT | DT_SINGLELINE);
-    hairline(hdc, x, 86, w);
-
-    draw_text(hdc, "USB DRIVE", x, 100, w, 16, f.label, COL_FAINT,
-              DT_LEFT | DT_SINGLELINE);
-    hairline(hdc, x, 196, w);
-
-    draw_text(hdc, "SETTINGS", x, 210, w, 16, f.label, COL_FAINT,
-              DT_LEFT | DT_SINGLELINE);
-    let col_w = (w - 12) / 2;
-    draw_text(hdc, "PARTITION STYLE", x, 238, col_w, 16, f.label,
-              COL_FAINT, DT_LEFT | DT_SINGLELINE);
-    draw_text(hdc, "BOOT MODE", x + col_w + 12, 238, col_w, 16,
-              f.label, COL_FAINT, DT_LEFT | DT_SINGLELINE);
-
-    // Settings list: label column left, controls right-aligned.
-    // Row 1: menu timeout (field + unit in the control column).
-    draw_text(hdc, "Menu timeout", x, 306, 340, 32, f.normal, COL_INK,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_text(hdc, "seconds", x + 436, 306, 60, 32, f.small, COL_MUTED,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    hairline(hdc, x, 346, w);
-    // Row 2: Windows 11 bypass switch with muted subtext.
-    draw_text(hdc, "Bypass Windows 11 checks", x, 354, 420, 20,
-              f.normal, COL_INK, DT_LEFT | DT_SINGLELINE);
-    draw_text(hdc, "TPM, Secure Boot, RAM, CPU and Storage checks", x, 374, 420,
-              16, f.small, COL_MUTED, DT_LEFT | DT_SINGLELINE);
-    hairline(hdc, x, 398, w);
-    // Row 3: verify switch.
-    draw_text(hdc, "Verify drive after writing", x, 406, 420, 32,
+    if app.mode == AppMode::Multi {
+        draw_text(hdc, "USB drive", x, 122, w, 14, f.label, COL_FAINT,
+                  DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "Partition style", x, 208, col_w, 14, f.label,
+                  COL_FAINT, DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "Boot mode", x + col_w + 12, 208, col_w, 14,
+                  f.label, COL_FAINT, DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "Menu timeout", x, 274, 300, 28, f.normal, COL_INK,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(hdc, "seconds", x + w - 60, 274, 60, 28, f.small, COL_MUTED,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        draw_text(hdc, "ISO file", x, 122, w, 14, f.label, COL_FAINT,
+                  DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "USB drive", x, 190, w, 14, f.label, COL_FAINT,
+                  DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "Partition style", x, 258, col_w, 14, f.label,
+                  COL_FAINT, DT_LEFT | DT_SINGLELINE);
+        draw_text(hdc, "Boot mode", x + col_w + 12, 258, col_w, 14,
+                  f.label, COL_FAINT, DT_LEFT | DT_SINGLELINE);
+    }
+    // Toggle rows (shared positions, compact).
+    let bypass_y = if app.mode == AppMode::Multi { 312 } else { 326 };
+    draw_text(hdc, "Bypass Windows 11 checks", x, bypass_y, 300, 28,
               f.normal, COL_INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    draw_text(hdc,
-              "Secure Boot must be off in BIOS. Windows 7-11 and Server, 32/64-bit.",
-              x, 450, w, 18, f.small, COL_MUTED, DT_LEFT | DT_SINGLELINE);
-
-    // Timeout field frame (borderless edit sits inside it).
-    {
-        let frame = Rect {
-            left: sc(x + 356),
-            top: sc(306),
-            right: sc(x + 428) - 1,
-            bottom: sc(338) - 1,
-        };
-        let border = if app.timeout_focused {
-            COL_ACCENT
-        } else {
-            COL_BORDER
-        };
-        draw_round(
-            hdc,
-            frame,
-            sc(8),
-            COL_FIELD,
-            border,
-            if app.timeout_focused { 2 } else { 1 },
-        );
+    hairline(hdc, x, bypass_y + 34, w);
+    if app.mode == AppMode::Multi {
+        draw_text(hdc, "Secure Boot support", x, bypass_y + 36, 300, 28,
+                  f.normal, COL_INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        hairline(hdc, x, bypass_y + 70, w);
+        draw_text(hdc, "Verify drive after writing", x, bypass_y + 74, 340, 24,
+                  f.normal, COL_INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        draw_text(hdc, "Verify drive after writing", x, bypass_y + 38, 340, 24,
+                  f.normal, COL_INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Thin progress track; animated segment while busy.
-    fill(hdc, x, 542, w, 3, COL_LINE);
-    if let Some(pct) = app.download_pct {
-        fill(hdc, x, 542, w * pct.min(100) as i32 / 100, 3, COL_ACCENT);
+    // Timeout field frame (Multi only).
+    if app.mode == AppMode::Multi {
+        let frame = Rect {
+            left: sc(x + w - 128),
+            top: sc(274),
+            right: sc(x + w - 58) - 1,
+            bottom: sc(302) - 1,
+        };
+        let border = if app.timeout_focused { COL_ACCENT } else { COL_BORDER };
+        draw_round(hdc, frame, sc(10), COL_FIELD, border,
+                   if app.timeout_focused { 2 } else { 1 });
+    }
+
+    // Progress block: stage + percentage, rounded bar below.
+    let shown_pct = app.single_pct.or(app.download_pct);
+    let stage = if shown_pct.is_some() || app.busy { app.progress_stage } else { "Ready" };
+    let prog_y = if app.mode == AppMode::Multi { 488 } else { 466 };
+    draw_text(hdc, stage, x, prog_y, w - 90, 20, f.button_small, COL_INK,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if shown_pct.is_some() {
+        draw_text(hdc, &format!("{}%", app.display_pct), x + w - 90, prog_y - 2, 90, 22,
+                  f.button, COL_INK, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+    let track = Rect { left: sc(x), top: sc(prog_y + 24), right: sc(x + w), bottom: sc(prog_y + 32) };
+    draw_round(hdc, track, sc(6), COL_FIELD, COL_LINE, 1);
+    if shown_pct.is_some() {
+        let fill_w = (w * app.display_pct.min(100) as i32 / 100).max(if app.display_pct > 0 { 12 } else { 0 });
+        if fill_w > 0 {
+            let bar = Rect { left: sc(x), top: sc(prog_y + 24), right: sc(x + fill_w), bottom: sc(prog_y + 32) };
+            draw_round(hdc, bar, sc(6), COL_ACCENT, COL_ACCENT, 1);
+        }
     } else if app.busy {
-        let seg = 120;
+        let seg = 110;
         let travel = w + seg;
-        let pos = ((app.progress_tick * 8) as i32) % travel - seg;
-        let sx = (x + pos).max(x);
-        let ex = (x + pos + seg).min(x + w);
+        let pos = ((app.progress_tick * 10) as i32) % travel - seg;
+        let sx = pos.max(0);
+        let ex = (pos + seg).min(w);
         if ex > sx {
-            fill(hdc, sx, 542, ex - sx, 3, COL_ACCENT);
+            let bar = Rect { left: sc(x + sx), top: sc(prog_y + 24), right: sc(x + ex), bottom: sc(prog_y + 32) };
+            draw_round(hdc, bar, sc(6), COL_ACCENT, COL_ACCENT, 1);
+        }
+    }
+    if buffered {
+        unsafe {
+            let r = ps.rc_paint;
+            BitBlt(real_hdc, r.left, r.top, r.right - r.left,
+                   r.bottom - r.top, mem_dc, r.left, r.top, 0x00CC0020);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(mem_bmp);
+            DeleteDC(mem_dc);
         }
     }
     unsafe { EndPaint(app.hwnd, &ps) };
@@ -3120,7 +3430,7 @@ fn start_self_update(app: &mut App, info: UpdateInfo) {
     app.download_pct = Some(0);
     app.set_busy(true);
     unsafe { ShowWindow(app.ctl(ID_CANCEL_DL), SW_SHOW) };
-    invalidate_progress(app.hwnd);
+    invalidate_progress(app);
     let cancel = app.download_cancel.clone();
     let target = app.hwnd as usize;
     std::thread::spawn(move || {
@@ -3169,7 +3479,7 @@ fn maybe_show_update(app: &mut App) {
         Some(UpdateCheckOutcome::Failed) => {
             message_box(
                 app,
-                "Could not check for updates. Check your internet connection and try again next launch.",
+                "Could not check for updates. Check your internet connection and try again from About.",
                 "Bootra",
             );
         }
@@ -3183,6 +3493,8 @@ fn maybe_show_update(app: &mut App) {
 
 struct ModalState {
     result: bool,
+    /// Extra footer button chosen (About: Check for updates).
+    extra: bool,
     done: bool,
     /// About dialog: draw the logo centered above the text.
     logo: bool,
@@ -3199,10 +3511,14 @@ extern "system" fn modal_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lre
                     open_url(GITHUB_URL);
                     return 0;
                 }
-                if (code == BN_CLICKED && (id == ID_MODAL_OK || id == ID_MODAL_CANCEL)) || id == 2 {
+                if (code == BN_CLICKED
+                    && (id == ID_MODAL_OK || id == ID_MODAL_CANCEL || id == ID_MODAL_EXTRA))
+                    || id == 2
+                {
                     let id = if id == 2 { ID_MODAL_CANCEL } else { id };
                     if !state_ptr.is_null() {
                         (*state_ptr).result = id == ID_MODAL_OK;
+                        (*state_ptr).extra = id == ID_MODAL_EXTRA;
                         (*state_ptr).done = true;
                     }
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -3361,7 +3677,7 @@ fn show_modal(
     cancel_text: Option<&str>,
     fonts: &Fonts,
 ) -> bool {
-    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 1, None)
+    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 1, None, None) == 1
 }
 
 fn show_modal_danger(
@@ -3372,7 +3688,7 @@ fn show_modal_danger(
     cancel_text: Option<&str>,
     fonts: &Fonts,
 ) -> bool {
-    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 2, None)
+    show_modal_inner(parent, title, body, ok_text, cancel_text, fonts, false, 2, None, None) == 1
 }
 
 fn show_modal_inner(
@@ -3385,9 +3701,11 @@ fn show_modal_inner(
     scrollable: bool,
     ok_kind: i32,
     link_text: Option<&str>,
-) -> bool {
+    extra_text: Option<&str>,
+) -> i32 {
+    // 1 = OK/action, 3 = extra footer button, 0 = cancel/close.
     if !register_custom_classes() {
-        return false;
+        return 0;
     }
     unsafe {
         let class_name = wide("BootraModal");
@@ -3418,7 +3736,14 @@ fn show_modal_inner(
         const PAD_BOTTOM: i32 = 20;
         let work = work_area();
         let max_w = 480.min(unscale(work.right - work.left) - 32).max(280);
-        let min_w = if cancel_text.is_some() { 380 } else { 320 }.min(max_w);
+        let min_w = if extra_text.is_some() {
+            452
+        } else if cancel_text.is_some() {
+            380
+        } else {
+            320
+        }
+        .min(max_w);
         let (natural_w, _) = dialog_text_metrics(parent, fonts.normal, body, max_w - 2 * PAD_X);
         let w = (natural_w + 2 * PAD_X).clamp(min_w, max_w);
         let text_w = w - 2 * PAD_X;
@@ -3468,10 +3793,11 @@ fn show_modal_inner(
             std::ptr::null_mut(),
         );
         if hwnd.is_null() {
-            return false;
+            return 0;
         }
         let mut state = Box::new(ModalState {
             result: false,
+            extra: false,
             done: false,
             logo: link_text.is_some(),
         });
@@ -3517,7 +3843,7 @@ fn show_modal_inner(
         if text.is_null() || ok.is_null() || cancel.map(|c| c.is_null()).unwrap_or(false) {
             SetWindowLongPtrW(hwnd, -21, 0);
             DestroyWindow(hwnd);
-            return false;
+            return 0;
         }
         // Conventional dialog footer: one right-aligned group, shared
         // 40px height, 12px gap, 24px margins. Cancel is the quieter,
@@ -3532,6 +3858,11 @@ fn show_modal_inner(
         let link = link_text.map(|t| mk(hwnd, "BootraButton", t, WS_TABSTOP, ID_MODAL_LINK, fonts.normal));
         if let Some(link) = link {
             place(link, PAD_X, btn_y, 112, BTN_H);
+        }
+        if let Some(t) = extra_text {
+            let extra = mk(hwnd, "BootraButton", t, WS_TABSTOP, ID_MODAL_EXTRA, fonts.normal);
+            // Between the link (left) and Close (right); wider label.
+            place(extra, PAD_X + 112 + 12, btn_y, 168, BTN_H);
         }
         // Modal guard lives here so EVERY modal (confirmations,
         // About, message boxes) queues worker/device/DPI messages
@@ -3602,13 +3933,19 @@ fn show_modal_inner(
         if quit {
             PostQuitMessage(0);
         }
-        state.result
+        if state.extra {
+            3
+        } else if state.result {
+            1
+        } else {
+            0
+        }
     }
 }
 
 fn message_box(app: &mut App, text: &str, caption: &str) {
     let parent = app.hwnd;
-    show_modal_inner(parent, caption, text, "OK", None, &app.fonts, false, 1, None);
+    show_modal_inner(parent, caption, text, "OK", None, &app.fonts, false, 1, None, None);
     // Messages queued while this modal was open must not sit stuck
     // until some later modal happens to drain them.
     drain_pending(app);
@@ -3653,6 +3990,23 @@ fn settings_summary(settings: &Settings) -> String {
             BootMode::Legacy => "Legacy only",
         },
         settings.timeout_sec,
+        if settings.win11_bypass { "on" } else { "off" },
+        if settings.verify_after_write {
+            "on"
+        } else {
+            "off"
+        }
+    )
+}
+
+fn single_settings_summary(settings: &Settings) -> String {
+    format!(
+        "Boot mode: {} - Windows 11 bypass {} - verify {}",
+        match settings.boot_mode {
+            BootMode::Both => "UEFI + Legacy",
+            BootMode::Uefi => "UEFI only",
+            BootMode::Legacy => "Legacy only",
+        },
         if settings.win11_bypass { "on" } else { "off" },
         if settings.verify_after_write {
             "on"
@@ -3749,6 +4103,11 @@ fn start_operation(app: &mut App, update: bool) {
     }
 
     app.updating = update;
+    app.op_single = false;
+    app.op_boot_mode = settings.boot_mode;
+    app.op_secure_boot = settings.secure_boot;
+    app.display_pct = 0;
+    app.progress_stage = if update { "Updating boot files" } else { "Preparing drive" };
     // No probe result may land mid-operation or enable Update
     // afterwards; the post-operation refresh re-probes.
     app.invalidate_probe();
@@ -3777,6 +4136,169 @@ fn start_operation(app: &mut App, update: bool) {
     });
 }
 
+
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: Hwnd,
+    h_instance: *mut c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *mut c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
+/// Single mode ISO picker: .iso files only, must exist.
+fn pick_iso_file(owner: Hwnd) -> Option<String> {
+    let filter: Vec<u16> = "ISO files (*.iso)\0*.iso\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut buf = vec![0u16; 32768];
+    let title = wide("Select ISO file");
+    let def_ext = wide("iso");
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner,
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER
+        flags: 0x0000_1000 | 0x0000_0800 | 0x0000_0008 | 0x0008_0000,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext.as_ptr(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null_mut(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+fn start_single_operation(app: &mut App) {
+    if app.busy || app.mode != AppMode::Single {
+        return;
+    }
+    let Some(iso_path) = app.single_iso.clone() else {
+        message_box(app, "Select an ISO file first.", "Bootra");
+        return;
+    };
+    let Some(disk) = app.selected_single_disk().cloned() else {
+        message_box(app, "Select a USB drive first.", "Bootra");
+        return;
+    };
+    let settings = app.settings_single();
+    let iso_name = iso_path.rsplit(['\\', '/']).next().unwrap_or(&iso_path).to_string();
+    let size_gb = disk.size as f64 / 1_000_000_000.0;
+    let body = format!(
+        "Write this ISO to the drive?\n\n{iso_name}\n\n{}\n{:.1} GB - serial {}\nPartition style: {} - {}\n\nEverything on this drive will be erased and the ISO files extracted onto it. This cannot be undone.",
+        disk.friendly_name,
+        size_gb,
+        sanitize_display_id(&disk.serial_number),
+        settings.partition_style.as_str(),
+        single_settings_summary(&settings)
+    );
+    let confirmed = show_modal_danger(
+        app.hwnd,
+        "Format USB drive?",
+        &body,
+        "Write ISO",
+        Some("Cancel"),
+        &app.fonts,
+    );
+    let device_changed = drain_pending(app);
+    if !confirmed {
+        app.log("Write cancelled.");
+        return;
+    }
+    if device_changed {
+        app.log("Drive changed while confirming. Check the selection and try again.");
+        return;
+    }
+    let snapshot = disk_snapshot(&disk);
+    app.updating = false;
+    app.op_single = true;
+    app.op_boot_mode = settings.boot_mode;
+    app.op_secure_boot = true;
+    app.invalidate_probe();
+    app.single_pct = Some(0);
+    app.display_pct = 0;
+    app.progress_stage = "Preparing";
+    app.op_cancel.store(false, Ordering::Relaxed);
+    app.cancelling = false;
+    app.set_busy(true);
+    unsafe {
+        SetWindowTextW(app.ctl(ID_S_CANCEL), wide("Cancel").as_ptr());
+        EnableWindow(app.ctl(ID_S_CANCEL), 1);
+        ShowWindow(app.ctl(ID_S_CANCEL), SW_SHOW);
+        ShowWindow(app.ctl(ID_S_WRITE), 0);
+    }
+    app.log("Writing ISO to USB drive...");
+    let target = app.hwnd as usize;
+    let log = log_fn_for(app.hwnd);
+    let progress: engine::ProgressFn = std::sync::Arc::new(move |pct: u32, stage: u32| {
+        unsafe { PostMessageW(target as Hwnd, MSG_SINGLE_PROGRESS, pct as Wparam, stage as Lparam) };
+    });
+    let cancel = app.op_cancel.clone();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine::prepare_single(&snapshot, &settings, &iso_path, &log, &progress, &cancel)
+        }))
+        .unwrap_or_else(|_| Err("The operation failed unexpectedly.".to_string()));
+        post_boxed(target, MSG_RESULT, result, true);
+    });
+}
+
+/// Visible Copy feedback (KiA: button felt unclicked): gold
+/// "Copied \u{2713}" for ~1.5s, then back to plain Copy.
+fn copy_feedback(app: &mut App) {
+    app.copy_feedback_ticks = 13; // 13 x 120ms timer ticks
+    for id in [ID_LOG_COPY, ID_S_LOG_COPY] {
+        unsafe {
+            SetWindowTextW(app.ctl(id), wide("Copied \u{2713}").as_ptr());
+            SendMessageW(app.ctl(id), MSG_SET_KIND, 1, 0);
+            InvalidateRect(app.ctl(id), std::ptr::null(), 1);
+        }
+    }
+}
+
 fn on_command(app: &mut App, id: i32, code: u32) {
     match (id, code) {
         (ID_REFRESH, BN_CLICKED) => {
@@ -3792,13 +4314,77 @@ fn on_command(app: &mut App, id: i32, code: u32) {
             app.download_cancel.store(true, Ordering::Relaxed);
             app.log("Cancelling download...");
         }
+        (ID_TAB_MULTI, BN_CLICKED) => {
+            if !app.busy && app.mode != AppMode::Multi {
+                app.mode = AppMode::Multi;
+                app.apply_mode();
+                // Fresh list for the tab just shown; a drive plugged
+                // in while the other tab was up must appear here.
+                refresh_disks(app);
+            }
+        }
+        (ID_TAB_SINGLE, BN_CLICKED) => {
+            if !app.busy && app.mode != AppMode::Single {
+                app.mode = AppMode::Single;
+                app.apply_mode();
+                refresh_disks(app);
+            }
+        }
+        (ID_S_BROWSE, BN_CLICKED) => {
+            if !app.busy {
+                if let Some(path) = pick_iso_file(app.hwnd) {
+                    app.single_iso = Some(path.clone());
+                    let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+                    unsafe { SetWindowTextW(app.ctl(ID_S_ISO_PATH), wide(&name).as_ptr()) };
+                    app.log(&format!("Selected ISO: {name}"));
+                    app.refresh_action_state();
+                }
+            }
+        }
+        (ID_S_REFRESH, BN_CLICKED) => {
+            app.log("Refreshing USB drive list...");
+            refresh_disks(app);
+        }
+        (ID_S_DISK_COMBO, CBN_SELCHANGE) => {
+            app.single_selection_lost = false;
+            app.refresh_action_state();
+        }
+        (ID_S_WRITE, BN_CLICKED) => start_single_operation(app),
+        (ID_S_CANCEL, BN_CLICKED) => {
+            if app.busy && app.op_single && !app.cancelling {
+                app.cancelling = true;
+                app.op_cancel.store(true, Ordering::Relaxed);
+                app.progress_stage = "Cancelling...";
+                unsafe {
+                    SetWindowTextW(app.ctl(ID_S_CANCEL), wide("Cancelling...").as_ptr());
+                    EnableWindow(app.ctl(ID_S_CANCEL), 0);
+                }
+                app.log("Cancelling... stopping at the next safe point.");
+                invalidate_progress(app);
+            }
+        }
+        (ID_LOG_TOGGLE, BN_CLICKED) | (ID_S_LOG_TOGGLE, BN_CLICKED) => {
+            app.log_open = !app.log_open;
+            resize_to_content(app);
+            app.apply_mode();
+        }
+        (ID_LOG_COPY, BN_CLICKED) => {
+            unsafe { SendMessageW(app.ctl(ID_LOG), MSG_LOG_COPY_ALL, 0, 0) };
+            copy_feedback(app);
+            app.log("Log copied to clipboard.");
+        }
+        (ID_S_LOG_COPY, BN_CLICKED) => {
+            unsafe { SendMessageW(app.ctl(ID_S_LOG), MSG_LOG_COPY_ALL, 0, 0) };
+            copy_feedback(app);
+            app.log("Log copied to clipboard.");
+        }
         (ID_PREPARE, BN_CLICKED) => start_operation(app, false),
         (ID_UPDATE, BN_CLICKED) => start_operation(app, true),
         (ID_ABOUT, BN_CLICKED) => {
             if app.busy {
                 return;
             }
-            show_modal_inner(
+            let choice = show_modal_inner(
                 app.hwnd,
                 "About Bootra",
                 &about_text(),
@@ -3808,8 +4394,13 @@ fn on_command(app: &mut App, id: i32, code: u32) {
                 false,
                 0,
                 Some("GitHub"),
+                Some("Check for updates"),
             );
             drain_pending(app);
+            if choice == 3 {
+                app.log("Checking GitHub for a newer version...");
+                start_update_check(app.hwnd);
+            }
         }
         (ID_TIMEOUT, EN_SETFOCUS) => {
             app.timeout_focused = true;
@@ -3832,19 +4423,37 @@ fn apply_fonts(app: &App) {
         ID_BOOTMODE,
         ID_TIMEOUT,
         ID_BYPASS,
+        ID_SECUREBOOT,
         ID_VERIFY,
         ID_PREPARE,
         ID_UPDATE,
         ID_LOG,
+        ID_LOG_COPY,
+        ID_LOG_TOGGLE,
         ID_ABOUT,
+        ID_TAB_MULTI,
+        ID_TAB_SINGLE,
+        ID_S_ISO_PATH,
+        ID_S_BROWSE,
+        ID_S_DISK_COMBO,
+        ID_S_REFRESH,
+        ID_S_STYLE,
+        ID_S_BOOTMODE,
+        ID_S_BYPASS,
+        ID_S_VERIFY,
+        ID_S_WRITE,
+        ID_S_CANCEL,
+        ID_S_LOG,
+        ID_S_LOG_COPY,
+        ID_S_LOG_TOGGLE,
     ] {
         let font = match id {
-            ID_STATUS | ID_ABOUT | ID_BYPASS | ID_VERIFY | ID_REFRESH => {
+            ID_STATUS | ID_ABOUT | ID_BYPASS | ID_SECUREBOOT | ID_VERIFY | ID_REFRESH | ID_LOG_COPY | ID_S_LOG_COPY | ID_LOG_TOGGLE | ID_S_LOG_TOGGLE | ID_S_ISO_PATH | ID_S_BROWSE | ID_S_REFRESH | ID_S_BYPASS | ID_S_VERIFY => {
                 app.fonts.small
             }
-            ID_PREPARE => app.fonts.button,
-            ID_UPDATE => app.fonts.button_small,
-            ID_LOG => app.fonts.mono,
+            ID_PREPARE | ID_S_WRITE => app.fonts.button,
+            ID_UPDATE | ID_TAB_MULTI | ID_TAB_SINGLE => app.fonts.button_small,
+            ID_LOG | ID_S_LOG => app.fonts.mono,
             _ => app.fonts.normal,
         };
         unsafe { SendMessageW(app.ctl(id), WM_SETFONT, font as Wparam, 1) };
@@ -3852,7 +4461,7 @@ fn apply_fonts(app: &App) {
 }
 
 fn apply_dpi(app: &mut App, dpi: u32, suggested: Option<Rect>) {
-    for id in [ID_DISK_COMBO, ID_STYLE, ID_BOOTMODE] {
+    for id in [ID_DISK_COMBO, ID_STYLE, ID_BOOTMODE, ID_S_DISK_COMBO, ID_S_STYLE, ID_S_BOOTMODE] {
         let ctl = app.ctl(id);
         let st = state_of::<DropState>(ctl);
         if !st.is_null() {
@@ -3866,7 +4475,7 @@ fn apply_dpi(app: &mut App, dpi: u32, suggested: Option<Rect>) {
         left: 0,
         top: 0,
         right: sc(WIN_W),
-        bottom: sc(WIN_H),
+        bottom: sc(win_h(&app)),
     };
     unsafe { AdjustWindowRectExForDpi(&mut rect, style, 0, 0, current_dpi()) };
     let (outer_w, outer_h) = (rect.right - rect.left, rect.bottom - rect.top);
@@ -3912,7 +4521,7 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
         // of handling them re-entrantly under the modal.
         if std::ptr::addr_of!((*app_ptr).modal_depth).read() > 0 {
             match msg {
-                MSG_LOG | MSG_DISKS | MSG_STATUS | MSG_RESULT | MSG_UPDATE_CHECK | MSG_DL_PROGRESS | MSG_DL_DONE | WM_DEVICECHANGE => {
+                MSG_LOG | MSG_DISKS | MSG_STATUS | MSG_RESULT | MSG_UPDATE_CHECK | MSG_DL_PROGRESS | MSG_DL_DONE | MSG_SINGLE_PROGRESS | WM_DEVICECHANGE => {
                     (*std::ptr::addr_of_mut!((*app_ptr).pending)).push((msg, w, l));
                     return 0;
                 }
@@ -3947,9 +4556,27 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 0
             }
             WM_TIMER => {
+                if app.copy_feedback_ticks > 0 {
+                    app.copy_feedback_ticks -= 1;
+                    if app.copy_feedback_ticks == 0 {
+                        for id in [ID_LOG_COPY, ID_S_LOG_COPY] {
+                            SetWindowTextW(app.ctl(id), wide("Copy").as_ptr());
+                            SendMessageW(app.ctl(id), MSG_SET_KIND, (-1i32) as Wparam, 0);
+                            InvalidateRect(app.ctl(id), std::ptr::null(), 1);
+                        }
+                    }
+                }
                 if app.busy {
                     app.progress_tick = app.progress_tick.wrapping_add(1);
-                    invalidate_progress(hwnd);
+                    if let Some(target) = app.single_pct.or(app.download_pct) {
+                        // Smooth and monotonic: ease toward the
+                        // target, never jump backward.
+                        if app.display_pct < target {
+                            let step = ((target - app.display_pct) / 4).max(1);
+                            app.display_pct = (app.display_pct + step).min(target);
+                        }
+                    }
+                    invalidate_progress(app);
                 }
                 0
             }
@@ -3992,6 +4619,7 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                         // Preserve the user's selection by disk identity,
                         // never silently jump to a different drive.
                         let previous = app.selected_disk().cloned();
+                        let previous_single = app.selected_single_disk().cloned();
                         app.disks = disks;
                         let combo = app.ctl(ID_DISK_COMBO);
                         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
@@ -4003,6 +4631,43 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                                 sanitize_display_id(&disk.serial_number)
                             );
                             SendMessageW(combo, CB_ADDSTRING, 0, wide(&text).as_ptr() as Lparam);
+                        }
+                        // Single tab combo: same list, own selection.
+                        {
+                            let scombo = app.ctl(ID_S_DISK_COMBO);
+                            SendMessageW(scombo, CB_RESETCONTENT, 0, 0);
+                            for disk in &app.disks {
+                                let text = format!(
+                                    "{} - {:.1} GB - {}",
+                                    disk.friendly_name,
+                                    disk.size as f64 / 1_000_000_000.0,
+                                    sanitize_display_id(&disk.serial_number)
+                                );
+                                SendMessageW(scombo, CB_ADDSTRING, 0, wide(&text).as_ptr() as Lparam);
+                            }
+                            let found_s = previous_single.as_ref().and_then(|prev| {
+                                app.disks.iter().position(|d| {
+                                    (!prev.serial_number.is_empty() || !prev.unique_id.is_empty())
+                                        && d.number == prev.number
+                                        && d.size == prev.size
+                                        && d.serial_number == prev.serial_number
+                                        && d.unique_id == prev.unique_id
+                                })
+                            });
+                            match found_s {
+                                Some(index) => {
+                                    app.single_selection_lost = false;
+                                    SendMessageW(scombo, CB_SETCURSEL, index, 0);
+                                }
+                                None if previous_single.is_some() || app.single_selection_lost => {
+                                    app.single_selection_lost = true;
+                                    SendMessageW(scombo, CB_SETCURSEL, -1isize as Wparam, 0);
+                                }
+                                None if !app.disks.is_empty() => {
+                                    SendMessageW(scombo, CB_SETCURSEL, 0, 0);
+                                }
+                                None => {}
+                            }
                         }
                         if app.disks.is_empty() {
                             if previous.is_some() {
@@ -4103,8 +4768,26 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 0
             }
             MSG_DL_PROGRESS => {
-                app.download_pct = Some(w as u32);
-                invalidate_progress(hwnd);
+                let pct = (w as u32).min(100);
+                if app.download_pct != Some(pct) {
+                    app.download_pct = Some(pct);
+                    app.progress_stage = "Downloading update";
+                    invalidate_progress(app);
+                }
+                0
+            }
+            MSG_SINGLE_PROGRESS => {
+                let pct = (w as u32).min(100);
+                let stage = single_stage_label(l as u32);
+                let changed = app.single_pct != Some(pct.max(app.single_pct.unwrap_or(0)))
+                    || (!app.cancelling && app.progress_stage != stage);
+                app.single_pct = Some(pct.max(app.single_pct.unwrap_or(0)));
+                if !app.cancelling {
+                    app.progress_stage = stage;
+                }
+                if changed {
+                    invalidate_progress(app);
+                }
                 0
             }
             MSG_DL_DONE => {
@@ -4129,6 +4812,18 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 0
             }
             MSG_RESULT => {
+                if app.single_pct == Some(100) {
+                    app.progress_stage = "Done";
+                }
+                app.single_pct = None;
+                app.cancelling = false;
+                unsafe {
+                    ShowWindow(app.ctl(ID_S_CANCEL), 0);
+                    if app.mode == AppMode::Single {
+                        ShowWindow(app.ctl(ID_S_WRITE), SW_SHOW);
+                    }
+                }
+                invalidate_progress(app);
                 let result = *Box::from_raw(l as *mut Result<(), String>);
                 // The drive just changed (or may have); Update
                 // stays disabled until the refresh below re-probes.
@@ -4137,12 +4832,25 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 match result {
                     Ok(()) => {
                         app.log("Finished.");
-                        let text = if app.updating {
-                            "Boot files updated. Your ISO files were kept; nothing was formatted."
+                        let sb_on = app.op_secure_boot;
+                        let has_uefi = app.op_boot_mode != BootMode::Legacy;
+                        let text = if app.op_single {
+                            single_done_text().to_string()
+                        } else if app.updating {
+                            multi_updated_text(has_uefi, sb_on)
                         } else {
-                            "Drive prepared.\n\nCopy your Windows or WinPE recovery ISO files onto the BOOTRA drive (root folder), then boot from the USB drive.\n\nSecure Boot must be off in the PC BIOS."
+                            multi_prepared_text(has_uefi, sb_on)
                         };
-                        message_box(app, text, "Bootra");
+                        message_box(app, &text, "Your drive is ready \u{2713}");
+                    }
+                    Err(e) if is_cancelled_error(&e) => {
+                        app.progress_stage = "Cancelled";
+                        app.log("Cancelled by user.");
+                        message_box(
+                            app,
+                            "Cancelled.\n\nThe drive may be incomplete and not bootable yet. Run Single Write again to rewrite it, or safely remove the drive.",
+                            "Bootra",
+                        );
                     }
                     Err(e) => {
                         app.log(&format!("ERROR: {e}"));
@@ -4157,7 +4865,11 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresu
                 if app.busy {
                     message_box(
                         app,
-                        "An operation is still running. Wait for it to finish.",
+                        if app.op_single {
+                            "Writing is still running. Use the Cancel button to stop it safely."
+                        } else {
+                            "An operation is still running. Wait for it to finish."
+                        },
                         "Bootra",
                     );
                     0
@@ -4232,6 +4944,14 @@ fn create_controls(app: &App) -> bool {
     mk(
         parent,
         "BootraCheck",
+        "Secure Boot support",
+        WS_TABSTOP,
+        ID_SECUREBOOT,
+        f.small,
+    );
+    mk(
+        parent,
+        "BootraCheck",
         "Verify drive after writing",
         WS_TABSTOP,
         ID_VERIFY,
@@ -4239,6 +4959,8 @@ fn create_controls(app: &App) -> bool {
     );
     unsafe {
         SendMessageW(app.ctl(ID_VERIFY), BM_SETCHECK, 1, 0);
+        SendMessageW(app.ctl(ID_SECUREBOOT), BM_SETCHECK, 1, 0);
+        SendMessageW(app.ctl(ID_SECUREBOOT), MSG_SET_KIND, 1, 0);
         // Settings-row mode: labels are painted in the label column,
         // the controls are only the switches in the control column.
         SendMessageW(app.ctl(ID_BYPASS), MSG_SET_KIND, 1, 0);
@@ -4261,6 +4983,11 @@ fn create_controls(app: &App) -> bool {
         f.button_small,
     );
     mk(parent, "BootraLog", "", WS_TABSTOP, ID_LOG, f.mono);
+    mk(parent, "BootraButton", "Copy", WS_TABSTOP, ID_LOG_COPY, f.small);
+    mk(parent, "BootraButton", "Show log", WS_TABSTOP, ID_LOG_TOGGLE, f.small);
+    // Log lines wrap: a long error must be fully readable, never
+    // cut off at the right edge (v0.8.0 field report).
+    unsafe { SendMessageW(app.ctl(ID_LOG), MSG_SET_WRAP, 1, 0) };
     // Shown only while a self-update download runs (over the
     // Update button's place); hidden the rest of the time.
     mk(
@@ -4272,6 +4999,29 @@ fn create_controls(app: &App) -> bool {
         f.button_small,
     );
     unsafe { ShowWindow(app.ctl(ID_CANCEL_DL), 0) }; // SW_HIDE
+    mk(parent, "BootraButton", "Multi", WS_TABSTOP, ID_TAB_MULTI, f.button_small);
+    mk(parent, "BootraButton", "Single", WS_TABSTOP, ID_TAB_SINGLE, f.button_small);
+    mk(parent, "STATIC", "No ISO selected", SS_LEFT, ID_S_ISO_PATH, f.small);
+    mk(parent, "BootraButton", "Select ISO", WS_TABSTOP, ID_S_BROWSE, f.small);
+    combo(parent, ID_S_DISK_COMBO, f.normal, &[], 0);
+    mk(parent, "BootraButton", "Refresh", WS_TABSTOP, ID_S_REFRESH, f.small);
+    combo(parent, ID_S_STYLE, f.normal, &["MBR", "GPT"], 0);
+    combo(parent, ID_S_BOOTMODE, f.normal, &["UEFI + Legacy (both)", "UEFI only", "Legacy only"], 0);
+    mk(parent, "BootraCheck", "Bypass Windows 11 checks", WS_TABSTOP, ID_S_BYPASS, f.small);
+    mk(parent, "BootraCheck", "Verify drive after writing", WS_TABSTOP, ID_S_VERIFY, f.small);
+    unsafe {
+        SendMessageW(app.ctl(ID_S_VERIFY), BM_SETCHECK, 1, 0);
+        SendMessageW(app.ctl(ID_S_BYPASS), MSG_SET_KIND, 1, 0);
+        SendMessageW(app.ctl(ID_S_VERIFY), MSG_SET_KIND, 1, 0);
+    }
+    mk(parent, "BootraButton", "Write", WS_TABSTOP, ID_S_WRITE, f.button);
+    // Shown only while Single Write runs, in Write's place.
+    mk(parent, "BootraButton", "Cancel", WS_TABSTOP, ID_S_CANCEL, f.button);
+    unsafe { ShowWindow(app.ctl(ID_S_CANCEL), 0) }; // SW_HIDE
+    mk(parent, "BootraLog", "", WS_TABSTOP, ID_S_LOG, f.mono);
+    mk(parent, "BootraButton", "Copy", WS_TABSTOP, ID_S_LOG_COPY, f.small);
+    mk(parent, "BootraButton", "Show log", WS_TABSTOP, ID_S_LOG_TOGGLE, f.small);
+    unsafe { SendMessageW(app.ctl(ID_S_LOG), MSG_SET_WRAP, 1, 0) };
     unsafe {
         SendMessageW(app.ctl(ID_TIMEOUT), EM_SETLIMITTEXT, 3, 0);
     }
@@ -4283,11 +5033,26 @@ fn create_controls(app: &App) -> bool {
         ID_BOOTMODE,
         ID_TIMEOUT,
         ID_BYPASS,
+        ID_SECUREBOOT,
         ID_VERIFY,
         ID_PREPARE,
         ID_UPDATE,
         ID_LOG,
+        ID_LOG_COPY,
         ID_ABOUT,
+        ID_TAB_MULTI,
+        ID_TAB_SINGLE,
+        ID_S_ISO_PATH,
+        ID_S_BROWSE,
+        ID_S_DISK_COMBO,
+        ID_S_REFRESH,
+        ID_S_STYLE,
+        ID_S_BOOTMODE,
+        ID_S_BYPASS,
+        ID_S_VERIFY,
+        ID_S_WRITE,
+        ID_S_LOG,
+        ID_S_LOG_COPY,
     ]
     .iter()
     .all(|id| !app.ctl(*id).is_null())
@@ -4338,6 +5103,7 @@ pub fn run() {
                 false,
                 1,
                 None,
+                None,
             );
             fonts.delete();
             return;
@@ -4367,20 +5133,6 @@ pub fn run() {
             return;
         }
 
-        let log_file = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("Bootra.log")));
-        if let Some(path) = &log_file {
-            // Rotate a huge log instead of growing forever.
-            if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 5_000_000 {
-                let _ = std::fs::write(path, "");
-            }
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path);
-        }
-
         let mut app = Box::new(App {
             hwnd: std::ptr::null_mut(),
             fonts,
@@ -4389,7 +5141,6 @@ pub fn run() {
             updating: false,
             progress_tick: 0,
             status_text: "Bootra on device: -".into(),
-            log_file,
             refresh_gen: 0,
             status_gen: 0,
             probe_state: None,
@@ -4403,7 +5154,20 @@ pub fn run() {
             pending_dpi: None,
             pending_update: None,
             download_cancel: Arc::new(AtomicBool::new(false)),
+            op_cancel: Arc::new(AtomicBool::new(false)),
+            cancelling: false,
             download_pct: None,
+            single_pct: None,
+            progress_stage: "Ready",
+            display_pct: 0,
+            mode: AppMode::Multi,
+            single_iso: None,
+            single_selection_lost: false,
+            op_single: false,
+            op_boot_mode: BootMode::Both,
+            op_secure_boot: true,
+            log_open: false,
+            copy_feedback_ticks: 0,
         });
 
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
@@ -4411,7 +5175,7 @@ pub fn run() {
             left: 0,
             top: 0,
             right: sc(WIN_W),
-            bottom: sc(WIN_H),
+            bottom: sc(win_h(&app)),
         };
         AdjustWindowRectExForDpi(&mut rect, style, 0, 0, current_dpi());
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
@@ -4448,7 +5212,7 @@ pub fn run() {
                 left: 0,
                 top: 0,
                 right: sc(WIN_W),
-                bottom: sc(WIN_H),
+                bottom: sc(win_h(&app)),
             };
             AdjustWindowRectExForDpi(&mut rect, style, 0, 0, current_dpi());
             let (w2, h2) = (rect.right - rect.left, rect.bottom - rect.top);
@@ -4466,6 +5230,7 @@ pub fn run() {
             return;
         }
         layout(&app);
+        app.apply_mode();
         // No list and no probe yet: both actions start disabled,
         // Update until a probe proves a Bootra drive.
         app.refresh_action_state();
@@ -4477,22 +5242,37 @@ pub fn run() {
         app.log(&format!("Bootra {APP_VERSION} started."));
         app.log("Only USB drives are listed; internal disks are never touched.");
         refresh_disks(&mut app);
-        // Ask first, every launch: "Update" checks GitHub and opens
-        // the download if a newer version exists; "Not now" means
-        // no network connection at all.
-        let update = show_modal(
-            hwnd,
-            "Update Bootra?",
-            "Check GitHub for a newer Bootra version and update if one is available?",
-            "Update",
-            Some("Not now"),
-            &app.fonts,
-        );
-        drain_pending(&mut app);
-        if update {
-            app.log("Checking GitHub for a newer version...");
-            start_update_check(hwnd);
+        // Ask only on the very first launch (KiA): later launches
+        // never prompt and never touch the network; About has a
+        // manual "Check for updates". The marker is written either
+        // way, so the question comes exactly once.
+        let marker = update_asked_path(std::env::var("LOCALAPPDATA").ok().as_deref());
+        let marker_exists = marker.as_ref().map(|p| p.exists()).unwrap_or(false);
+        if should_ask_update(marker_exists) {
+            let update = show_modal(
+                hwnd,
+                "Update Bootra?",
+                "Check GitHub for a newer Bootra version and update if one is available?\n\nYou can check again anytime from About.",
+                "Update",
+                Some("Not now"),
+                &app.fonts,
+            );
+            drain_pending(&mut app);
+            if let Some(path) = &marker {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(path, "asked\n");
+            }
+            if update {
+                app.log("Checking GitHub for a newer version...");
+                start_update_check(hwnd);
+            }
         }
+        // The first listing ran under the modal; run one more now
+        // that the main window is live so the drive list can never
+        // be lost to modal message queueing.
+        refresh_disks(&mut app);
 
         let mut msg = Msg::default();
         loop {
