@@ -16,7 +16,7 @@ boot tool), or **untested** (honest, needs hardware).
 | Legacy BIOS, MBR | GRUB boot.img in sector 0, core.img in 1 MiB gap before partition 1 (unchanged by layout swap; data starts at 1 MiB). Boot partition marked active. |
 | Legacy BIOS, GPT | Core in gap after GPT entries (LBA 34), same 1 MiB first-partition offset. Some old BIOSes refuse GPT USB boot: platform limit, use MBR. |
 | UEFI, MBR or GPT | Both supported. GPT boot partition is created with the real ESP partition type (v0.6.4; some firmware only offers the fallback loader on ESP-typed partitions). MBR boot partition marked active. |
-| Secure Boot ON | Not supported: GRUB unsigned, bundled MokManager unsigned. Clear instruction: turn Secure Boot off. Windows 7 itself does not support Secure Boot. |
+| Secure Boot ON | Multi (64-bit UEFI, default on): shim 15.8 (signed by Microsoft UEFI CA 2011) + MokManager + Bootra-signed GRUB; one-time enrollment of `ENROLL_THIS_KEY_IN_MOKMANAGER.cer` from the FAT32 `BOOTRABOOT` partition. 32-bit UEFI has no shim (Secure Boot must be off); UEFI CA 2023-only firmware may reject the 2011-signed shim. Single mode uses Windows' own signed boot files. Windows 7 itself does not support Secure Boot. |
 | 32-bit UEFI (ia32) | GRUB ia32 + wimboot.i386 included. Untested on hardware. Windows 7 x86 has no UEFI support at all (Microsoft): Legacy only. Win8/10 x86 UEFI exists. |
 | >4 GB ISO / install.wim | Fine: data partition NTFS, ISO copied as-is, nothing extracted/split. |
 | install.wim / .esd / .swm | All detected as install media; Setup reads them from mounted ISO. |

@@ -1,11 +1,17 @@
 # Bootra
 
-**Prepare a USB drive. Copy ISO files onto it. Boot and install.**
+**Two modes: Multi (copy ISO files) and Single (write one ISO).**
 
-Bootra prepares a flash drive for booting once. After that you simply copy
-your `.iso` files onto the drive in Explorer - there is no ISO
-selection inside the app. At boot, a menu lists the ISO files on the drive
-and boots the one you pick. Each ISO is inspected by its contents at
+**Multi** prepares a flash drive once; after that you simply copy
+your `.iso` files onto the drive in Explorer, and at boot a menu lists
+them and boots the one you pick. **Single** is Rufus-style: select one
+ISO inside the app and Bootra extracts its files onto the drive, which
+then boots that one Windows directly. Single uses ONE visible FAT32
+partition for the whole drive - partitioned and formatted once, no
+second boot partition - and boots with the ISO's own boot files
+(bootmgr/BCD for Legacy, efi/boot for UEFI); an install.wim over
+4 GB is split into install.swm parts with DISM. The two tabs are
+fully independent. Each ISO is inspected by its contents at
 boot-menu time and routed automatically - there is no per-app support
 list to maintain:
 
@@ -24,6 +30,12 @@ Legacy BIOS). Windows 7 is handled architecturally (see below) but
 its end-to-end hardware retest is still pending - see Status and
 COMPATIBILITY.md for the full matrix.
 
+**Host requirement: Windows 8.1 or later** (64-bit) to run
+Bootra.exe itself - it uses the Windows Storage cmdlets, which
+need Windows 8+. Windows 7, 8 and early Windows 10 (before 1607)
+are not supported as the host; that is about the PC preparing
+the drive, not about installing Windows 7 from it.
+
 ## How to use
 
 1. Run `Bootra.exe` (portable, no installer; it asks for administrator
@@ -36,12 +48,17 @@ COMPATIBILITY.md for the full matrix.
    up to five folders deep); the boot menu finds them all.
 4. Boot the PC from the USB drive and pick an ISO in the menu.
 
-**Secure Boot must be off in the PC BIOS.** The boot menu is GRUB, which
-Microsoft does not sign; with Secure Boot on, most PCs will refuse it.
-Turning Secure Boot off is the supported path. The drive also carries
-shim/MokManager (64-bit UEFI only), but the bundled MokManager
-(`mmx64.efi`) is not signed, so MOK key enrollment under Secure Boot
-cannot be relied on and is not a supported alternative.
+**Secure Boot can stay on** (Multi mode, "Secure Boot support" on by
+default, 64-bit UEFI). The first time you boot the drive on a PC, a blue
+MokManager screen appears: choose **Enroll key from disk**, open the
+**BOOTRABOOT** partition (FAT32), select `ENROLL_THIS_KEY_IN_MOKMANAGER.cer`, then
+**Continue**, **Yes**, **Reboot**. This one-time enrollment trusts
+Bootra's signed boot menu on that PC; after that it boots normally with
+Secure Boot on. Note: 32-bit UEFI has no shim (Secure Boot must be off),
+and newer PCs shipping with only Microsoft UEFI CA 2023 may reject the
+UEFI CA 2011-signed shim. Turn the toggle off to boot GRUB directly instead -
+then Secure Boot must be off in the PC BIOS. Single mode uses Windows'
+own signed boot files, so Secure Boot can stay on there too.
 
 ## Updating without formatting
 
@@ -71,6 +88,7 @@ There is no legacy migration.
 - Boot mode: UEFI + Legacy, UEFI only, or Legacy only
 - Boot menu timeout in seconds (0 = wait for your choice, max 120)
 - Optional Windows 11 TPM / Secure Boot / RAM / CPU / Storage check bypass (off by default). Note: Windows 11 24H2 and later also require a CPU with SSE4.2/POPCNT; that cannot be bypassed.
+- Secure Boot support (Multi, on by default; one-time key enrollment per PC)
 - Verify drive after writing (on by default)
 
 The drive gets a large NTFS partition first (label BOOTRA, for your ISO
@@ -95,7 +113,7 @@ this, so Bootra is built around preventing it:
   and serial and warns that everything will be erased.
 - Legacy boot code is written only to the identity-verified USB disk,
   preserving its partition table.
-- Any failed step stops the operation and is recorded in `Bootra.log`.
+- Any failed step stops the operation and is shown in the in-app log.
 
 ## Notes
 
@@ -115,7 +133,9 @@ this, so Bootra is built around preventing it:
 - Windows 7: any USB port works by design (x64; the 32-bit
   xHCI package is incomplete upstream - its INF also references
   xhcihlpr.sys, which is not bundled - so Win7 x86 on a USB 3.0
-  port is unproven). Windows 7 PE has no
+  port is unproven; the helper stages the driver into the
+  installed Windows only when drvload actually loaded it, so
+  the incomplete 32-bit package is never staged). Windows 7 PE has no
   USB 3.0 (xHCI) driver, so the helper loads a bundled generic
   xHCI driver (xHCI98, GPL) before looking for the drive, stages
   it into the installed Windows, and - on 64-bit, where that
@@ -149,9 +169,9 @@ Bootra writes these open-source components to the USB boot partition:
 - wimboot 2.9.0 (boots `boot.wim`), with the EFI LoadFile2 initrd
   patch (ipxe/wimboot PR #49) so GRUB can pass `boot.wim` to it
   under UEFI - GNU GPL v2
-- shim 16.1 + MokManager (bundled for the Secure Boot chain, but the
-  bundled `mmx64.efi` is unsigned, so MOK enrollment under Secure
-  Boot is not a supported path - turn Secure Boot off) - BSD 2-Clause
+- shim 15.8 + MokManager (Fedora build, Secure Boot chain; GRUB is
+  signed with Bootra's own key, enrolled once via MokManager)
+  - BSD 2-Clause
 - ImDisk 2.1.2 (ISO mount driver for the Windows 7 PE path, where
   there is no native ISO mount) - GNU GPL v2
 - xHCI98 3.6.0.0 generic USB 3.0 host controller driver (embedded
@@ -164,8 +184,6 @@ your own ISO at boot time.
 
 ## Status
 
-v0.7.9. Proven on hardware: Windows 7 and Windows 10 boot in both UEFI and Legacy mode (Lenovo G580). Secure Boot must be off. Test on a spare flash drive first. On startup Bootra asks before checking GitHub for a newer version and can download and install it in-app. Full matrix: COMPATIBILITY.md.
-
----
+v0.8.0 adds two fully independent modes (Multi and Single), Secure Boot support in Multi, an in-app log, and a clear message when an ISO's architecture cannot boot on the PC's UEFI. Both modes are proven on real hardware. Full matrix: COMPATIBILITY.md. Test on a spare flash drive first.
 
 Built by KiA Ashkan, with the help of Muse.
