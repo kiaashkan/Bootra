@@ -2,7 +2,11 @@
 
 English | [فارسی](README.fa.md)
 
-**Bootra's unique feature: two fully independent modes in one app — Multi and Single.** Other tools either keep many ISO files on the drive with a boot menu, or write one ISO to the drive. Bootra does both, in two fully separate tabs; each mode has its own settings, drive selection and log, and neither affects the other.
+| Multi mode | Single mode |
+|---|---|
+| ![Bootra Multi mode](assets/screenshot-multi.png) | ![Bootra Single mode](assets/screenshot-single.png) |
+
+Other tools either keep many ISO files on the drive with a boot menu, or write one ISO to the drive. Bootra does both, in two fully separate tabs; each mode has its own settings, drive selection and log, and neither affects the other.
 
 **Multi** prepares a flash drive once; after that you simply copy
 your `.iso` files onto the drive in Explorer, and at boot a menu lists
